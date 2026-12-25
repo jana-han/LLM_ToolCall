@@ -1,5 +1,6 @@
 {
   "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true, "root": ".." },
+  "files": { "includes": ["**", "!**/*.md"] },
   "formatter": { "indentStyle": "space", "lineWidth": 100 },
   "linter": {
     "rules": {

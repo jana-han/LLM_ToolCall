@@ -156,7 +156,8 @@ Idempotency records, approvals and limits live in the store.
 | `PostgresStore(url)` | Several hosts |
 
 ```python
-from llm_toolcall.postgres import PostgresStore  # pip install "llm-toolcall[postgres]" "psycopg[binary]"
+# pip install "llm-toolcall[postgres]" "psycopg[binary]"
+from llm_toolcall.postgres import PostgresStore
 
 gateway = Gateway(store=PostgresStore("postgresql://app@db/agents"), digest_key=KEY)
 ```
