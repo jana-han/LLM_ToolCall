@@ -1,4 +1,4 @@
-"""Command line: inspect, lint, lock and serve a gateway, and verify audit files."""
+"""Command line: inspect, lint, check, lock and serve a gateway, and verify audit files."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from .audit import AuditTampered, verify_audit
+from .doctor import doctor
 from .gateway import Gateway, Session
 from .lint import estimate_tokens, lint
 
@@ -32,6 +33,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for name, text in {
         "inspect": "list tools with tier, owner, version and scopes",
         "lint": "advise on tool design; exits 1 if there is any advice",
+        "doctor": "check the setup before production; exits 1 if something is missing",
         "lock": "write tool fingerprints to a lock file",
         "check": "compare tools with the lock file; exits 1 on any difference",
     }.items():
@@ -69,6 +71,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"{t.name:32} {t.tier.name:17} v{t.version:6} {t.owner:16} {scopes}")
         print(f"{len(registry)} tools, about {estimate_tokens(registry)} tokens of definitions")
         return 0
+    if args.command == "doctor":
+        problems = doctor(_load(args.target, Gateway))
+        print("\n".join(problems) or "Ready, as far as this can check.")
+        print("Not checked: network limits, and who your login system lets approve.")
+        return int(bool(problems))
     if args.command == "lint":
         advice = lint(registry)
         print("\n".join(advice) or "No advice.")

@@ -35,6 +35,7 @@ class PolicyRequest:
     agent: Agent
     tainted: bool
     cost: Decimal | None
+    saw_sensitive: bool = False
 
 
 Rule = Callable[[PolicyRequest], "Decision | None"]
@@ -49,6 +50,8 @@ class Policy:
     tainted_controls: Mapping[RiskTier, Control] = field(
         default_factory=lambda: {RiskTier.REVERSIBLE_WRITE: Control.APPROVE}
     )
+    # Applied to tools with ``sends_out`` once the session has read sensitive data.
+    leak_control: Control = Control.APPROVE
     rules: Sequence[Rule] = ()
     approval_ttl_s: float = 3600
     # Require someone other than the requesting user to approve.
@@ -64,6 +67,9 @@ class Policy:
                 self.tainted_controls.get(tier, Control.AUTO), "untrusted content in session"
             )
             decision = max(decision, tainted, key=lambda d: d.control)
+        if request.saw_sensitive and request.tool.sends_out:
+            leak = Decision(self.leak_control, "sensitive data could leave through this tool")
+            decision = max(decision, leak, key=lambda d: d.control)
         for rule in self.rules:
             try:
                 verdict = rule(request)
@@ -84,3 +90,5 @@ class Budget:
     max_seconds: float | None = 900
     max_spend: Decimal | int | str | None = None
     max_identical_calls: int | None = 3
+    # Invalid calls in a row to one tool. A valid call always gets through.
+    max_invalid_calls: int | None = 3

@@ -19,6 +19,10 @@ class Registry:
         self._disabled: dict[str, str] = {}
         self._pins = dict(pins) if pins is not None else None
 
+    @property
+    def pinned(self) -> bool:
+        return self._pins is not None
+
     def add(self, tool: Tool) -> Tool:
         if tool.name in self._tools:
             raise ConfigurationError(f"Tool {tool.name!r} is already registered")

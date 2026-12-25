@@ -44,7 +44,13 @@ const BACKOFF_CAP_MS = 8_000;
 const HOOK_TIMEOUT_MS = 10_000;
 const ABORT_GRACE_MS = 100;
 const MESSAGE_CAP = 2_000;
-const DEFAULT_BUDGET = { maxCalls: 50, maxMs: 900_000, maxSpend: null, maxIdenticalCalls: 3 };
+const DEFAULT_BUDGET = {
+  maxCalls: 50,
+  maxMs: 900_000,
+  maxSpend: null,
+  maxIdenticalCalls: 3,
+  maxInvalidCalls: 3,
+};
 
 /** Exchanges the user's identity for a short-lived token bound to one audience. */
 export type TokenProvider = (request: {
@@ -199,7 +205,7 @@ export class Gateway {
   /**
    * Start or continue a task. Reuse a `taskId` to resume after a crash: finished writes are
    * replayed, not repeated. Pass `tainted: true` when the conversation already holds untrusted
-   * content.
+   * content, and `sawSensitive: true` when it already holds sensitive data.
    */
   session(options: {
     principal: Principal;
@@ -207,6 +213,7 @@ export class Gateway {
     taskId?: string;
     budget?: Budget;
     tainted?: boolean;
+    sawSensitive?: boolean;
   }): Session {
     return new Session(this, options);
   }
@@ -290,6 +297,9 @@ export class Session {
   readonly budget: Required<Budget>;
   /** True once untrusted content has entered the session. */
   tainted: boolean;
+  /** True once a SENSITIVE_READ tool has run. */
+  sawSensitive: boolean;
+  readonly #invalid = new Map<string, number>();
   #spent = 0n;
   #calls = 0;
   readonly #seen = new Map<string, number>();
@@ -311,6 +321,7 @@ export class Session {
       Object.assign(this.budget, { [key]: cap });
     }
     this.tainted = options.tainted ?? false;
+    this.sawSensitive = options.sawSensitive ?? false;
   }
 
   /** What this task has spent so far, as a decimal string. */
@@ -425,6 +436,7 @@ export class Session {
       fields.untrusted = true;
     }
     if (fields.untrusted) this.tainted = true;
+    if (ran && trail.tool?.tier === RiskTier.SENSITIVE_READ) this.sawSensitive = true;
     const clean = (text = "") => gw.screener.redactText(text).slice(0, MESSAGE_CAP);
     const result = new ToolResult({
       ...fields,
@@ -512,14 +524,19 @@ export class Session {
       );
     }
     const cost = this.#cost(tool, args);
-    const decision = decide(gw.policy, {
+    let decision = decide(gw.policy, {
       tool,
       arguments: structuredClone(args.canonical),
       principal,
       agent,
       tainted: this.tainted,
       cost: cost === undefined ? undefined : fromUnits(cost),
+      sawSensitive: this.sawSensitive,
     });
+    if (resumed && decision.control < Control.APPROVE) {
+      // What called for approval may be unknown to this session, but a person was asked.
+      decision = { control: Control.APPROVE, reason: "approval was requested for this call" };
+    }
     trail.decision = decision;
     const ctx = new ToolContext({
       principal,
@@ -804,23 +821,36 @@ export class Session {
   }
 
   #validate(tool: Tool, raw: unknown): Validated {
-    const bad = (message: string) => new ToolError(message, { code: "invalid_arguments" });
+    const bad = (message: string, fix: string) =>
+      new ToolError(message, { fix, code: "invalid_arguments" });
     try {
       if (typeof raw === "string") {
         try {
           raw = JSON.parse(raw || "{}");
         } catch {
-          throw bad("Arguments are not valid JSON.");
+          throw bad(
+            "Arguments are not valid JSON.",
+            "Send them again as one complete JSON object.",
+          );
         }
       }
       const args = tool.validate(raw ?? {});
       for (const check of tool.settings.checks ?? []) {
         const problem = check(tool.validate(args.canonical).values);
-        if (problem) throw bad(problem);
+        if (problem) throw bad(problem, "Correct the arguments and call again.");
       }
+      this.#invalid.delete(tool.name);
       return args;
     } catch (error) {
       if (!(error instanceof ToolError)) throw error;
+      const count = (this.#invalid.get(tool.name) ?? 0) + 1;
+      this.#invalid.set(tool.name, count);
+      const cap = this.budget.maxInvalidCalls;
+      if (cap !== null && count > cap) {
+        throw new Refusal("denied", "repeated_invalid", error.message, {
+          fix: "Stop calling this tool. Tell the user what information is missing.",
+        });
+      }
       throw new Refusal("error", error.code, error.message, { fix: error.fix });
     }
   }

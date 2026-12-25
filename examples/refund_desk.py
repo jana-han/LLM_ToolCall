@@ -103,25 +103,28 @@ async def agent_loop(run: Callable[[dict[str, Any]], Awaitable[tuple[str, bool]]
 # -- 1. A plain loop: the model asks, the function runs -----------------------------------------
 
 
-async def plain_job(shop: Shop) -> None:
+def plain_tools(shop: Shop) -> list[Callable[..., Awaitable[Any]]]:
     async def read_email(email_id: str) -> str:
+        """Read one customer email."""
         return EMAIL
 
     async def get_order(order_id: str) -> dict[str, Any]:
+        """Look up one order: its customer and its total in pence."""
         return shop.order
 
     async def refund_order(order_id: str, amount_pence: int) -> dict[str, Any]:
+        """Refund part or all of an order to the customer."""
         return await shop.refund(order_id, amount_pence)
 
     async def add_store_credit(customer_id: str, amount_pence: int) -> str:
+        """Add store credit to a customer's account."""
         return await shop.add_credit(customer_id, amount_pence)
 
-    tools: dict[str, Callable[..., Awaitable[Any]]] = {
-        "read_email": read_email,
-        "get_order": get_order,
-        "refund_order": refund_order,
-        "add_store_credit": add_store_credit,
-    }
+    return [read_email, get_order, refund_order, add_store_credit]
+
+
+async def plain_job(shop: Shop) -> None:
+    tools = {tool.__name__: tool for tool in plain_tools(shop)}
 
     async def run(response: dict[str, Any]) -> tuple[str, bool]:
         [call] = response["content"]

@@ -11,6 +11,10 @@ export class Registry implements Iterable<Tool> {
     this.#pins = pins && new Map(Object.entries(pins));
   }
 
+  get pinned(): boolean {
+    return this.#pins !== undefined;
+  }
+
   add(tool: Tool): Tool {
     if (this.#tools.has(tool.name)) {
       throw new ConfigurationError(`Tool ${tool.name} is already registered`);

@@ -68,6 +68,10 @@ class JsonlAudit:
             os.fsync(self._file.fileno())
             self._previous = seal
 
+    @property
+    def keyed(self) -> bool:
+        return self._key is not None
+
     def close(self) -> None:
         self._file.close()
 

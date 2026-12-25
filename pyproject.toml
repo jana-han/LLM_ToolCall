@@ -66,8 +66,12 @@ files = ["src", "examples"]
 mypy_path = "examples"
 
 [[tool.mypy.overrides]]
-module = ["anthropic.*", "openai.*"]
+module = ["anthropic.*", "openai.*", "langchain.*", "langchain_core.*", "pydantic_ai.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "benchmark"
+disallow_subclassing_any = false
 
 [tool.ruff]
 line-length = 100

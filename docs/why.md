@@ -26,6 +26,12 @@ What the demo does and does not show:
   result does not depend on that.
 - The gateway did not detect the instruction. It made writes stricter because the session had read
   untrusted content, so the person approving made the decision.
+- [`benchmark.py`](../examples/benchmark.py) runs the same job with real PydanticAI and LangChain
+  agents (2.84 and 1.7 when we last ran it, in December 2026), alone and with `session.functions()`.
+  Alone, each ends with the same loss as the plain loop.
+- That compares defaults, not what the frameworks can do. Both can pause a tool for approval, and
+  LangGraph can save its progress. Neither makes a refund with a lost reply safe to repeat: that needs
+  an idempotency key and a check, from you or from this library.
 - The plain loop is a simple one. You can add these protections by hand; the library is them already
   written and tested.
 - A second delivery is recognised because it has the same `task_id` and the same arguments. If a
@@ -42,6 +48,7 @@ their current docs, and please open an issue if a line here is wrong.
 | Tool calling in a model API | The request format | Everything after the request |
 | [OpenAI Agents SDK](https://openai.github.io/openai-agents-python/human_in_the_loop/), [LangChain](https://docs.langchain.com/oss/python/langchain/human-in-the-loop), [Pydantic AI](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/), [Vercel AI SDK](https://ai-sdk.dev/docs/agents/tool-approvals) | An agent loop that can pause a tool for approval. LangChain also lets the reviewer edit the call | Safe repeats of writes. LangGraph's docs, for example, ask you to make [side effects idempotent](https://docs.langchain.com/oss/python/langgraph/interrupts), because a resumed node runs again from its start |
 | [MCP](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) | A standard way to connect tools | Enforcement. Its tool annotations are [hints](https://blog.modelcontextprotocol.io/posts/2026-03-16-tool-annotations/), not controls |
+| A policy engine | Rules for allow, block or ask, kept in one place | What happens after "allow": repeats, lost replies and undoing half-finished work |
 | [Temporal](https://docs.temporal.io/activity-definition) and other workflow engines | Durable steps and retries, more complete than `Saga` here | Idempotency keys for your activities, and rules about what a model may do |
 | [Microsoft Agent Governance Toolkit](https://github.com/microsoft/agent-governance-toolkit) | The closest alternative, and much broader: policy files, approvals, hash-chained audit, sagas, more languages | We found no description of how it handles a write whose outcome is unknown. Check this for your case |
 
@@ -52,8 +59,9 @@ their current docs, and please open an issue if a line here is wrong.
 - **Approval of one exact call.** An approval covers those arguments, that user, agent, task and tool
   version. It works once and expires.
 - **Rules that react to what was read.** After untrusted content, reversible writes need a person
-  too.
-- **No framework to adopt.** The core needs only `pydantic` or `zod`. Python and TypeScript services
+  too. After sensitive data, so do tools that send data out.
+- **Nothing to deploy and no framework to adopt.** It is a library in your process: no proxy, service
+  mesh or workflow server. The core needs only `pydantic` or `zod`. Python and TypeScript services
   can share one approval queue in PostgreSQL.
 
 ### When you do not need it

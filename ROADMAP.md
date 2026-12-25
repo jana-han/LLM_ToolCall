@@ -6,9 +6,7 @@ use case. Real use decides what moves up.
 
 ## Now: make it easy to adopt
 
-- **Adapters for agent frameworks**, starting with LangChain and the OpenAI Agents SDK. Today the
-  adapters cover the raw Anthropic and OpenAI APIs, so framework users have to connect tools
-  themselves.
+- **TypeScript drop-in** for the Vercel AI SDK, as `session.functions()` is for Python frameworks.
 - **Approval notifications.** A hook that runs when a call starts waiting, so your code can post to
   Slack, send an email or call a webhook. Today you have to poll `pending_approvals`.
 - **Live-model results.** Run the tool selection test and the refund demo against real models, often
@@ -39,7 +37,8 @@ use case. Real use decides what moves up.
 
 ## Not planned
 
-- **An agent framework or model loop.** The gateway should work with the one you have.
+- **An agent framework or model loop.** PydanticAI, LangGraph and the provider SDKs do that. The
+  gateway should be easy to add to them.
 - **A prompt-injection classifier.** The gateway limits what a misled model can do. Detection can
   sit in front of it.
 - **A code sandbox.** Use one that can reach your systems only through the gateway.

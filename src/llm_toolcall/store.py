@@ -285,6 +285,7 @@ class SqliteStore(SqlStore):
         if path != ":memory:":
             # The file holds call arguments and results, so create it private to this user.
             os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+        self.in_memory = path == ":memory:"
         self._clock = clock
         self._lock = threading.Lock()
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)

@@ -89,7 +89,8 @@ and runs past `timeoutMs` is held as `unknown`, unless `checkStatus` finds it ap
 
 ## Before production
 
-The defaults suit a first try. For real writes, change these:
+The defaults suit a first try. For real writes, change these. `doctor(gateway)` returns what is still
+missing, so a test can check that it is empty:
 
 - `store: new SqliteStore("state.db")`, or `await PostgresStore.create(new pg.Pool(...))` on several
   hosts. The default is in memory, so a restart forgets approvals and finished writes.
@@ -104,7 +105,7 @@ The defaults suit a first try. For real writes, change these:
 
 - Times are in milliseconds, and `tracer` takes an OpenTelemetry tracer:
   `trace.getTracer("my-app")`.
-- There is no command line or tool linter.
+- There is no command line, tool linter or `session.functions()`.
 - Both can share one PostgreSQL database, with one approval screen for both. Run each task from start
   to finish in one language, because the keys of the same call differ.
 

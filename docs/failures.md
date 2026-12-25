@@ -21,7 +21,7 @@ The pattern is that the gateway can enforce what code can check. It cannot know 
 
 | Failure | | What happens |
 | --- | --- | --- |
-| Missing or invalid arguments | Handled | Refused before anything runs, with the fields to correct. For a valid but wrong value, add `checks` or a policy rule |
+| Missing or invalid arguments | Handled | Refused before anything runs, with the fields to correct. After three in a row the model is told to stop and ask. For a valid but wrong value, add `checks` or a policy rule |
 | Missing context | Partly | A missing required argument is refused. A guessed value is noticed only if the tool [requires](guide.md#steps-that-must-come-first) an earlier step with the same value |
 | Wrong order | Handled | A tool with `requires` is refused until the named steps have succeeded. A `Saga` follows the order in your code |
 | Dependency not finished | Handled | As above. A step that failed, or still waits for approval, does not count |

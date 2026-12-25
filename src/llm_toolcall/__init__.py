@@ -1,6 +1,7 @@
 """Governed tool calling: the model proposes a call, a deterministic layer decides."""
 
 from .audit import AuditSink, AuditTampered, JsonlAudit, LoggingAudit, MemoryAudit, verify_audit
+from .doctor import doctor
 from .errors import (
     ConfigurationError,
     OutcomeUnknown,
@@ -61,5 +62,6 @@ __all__ = [
     "ToolError",
     "ToolResult",
     "TransientError",
+    "doctor",
     "verify_audit",
 ]

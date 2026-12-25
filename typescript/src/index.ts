@@ -6,6 +6,7 @@ export {
   MemoryAudit,
   verifyAudit,
 } from "./audit.ts";
+export { doctor } from "./doctor.ts";
 export {
   ConfigurationError,
   NotPermitted,

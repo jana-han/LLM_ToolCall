@@ -94,6 +94,8 @@ export interface ToolSettings<A> {
   audience?: string;
   /** Hosts that `ctx.checkEgress` allows. */
   egress?: readonly string[];
+  /** What it is given leaves your systems: email, web search, fetching a URL, a webhook. */
+  sendsOut?: boolean;
   /** Argument names to hide from the audit log. Approvers still see them. */
   sensitive?: readonly (keyof A & string)[];
 }
@@ -194,6 +196,7 @@ export class Tool {
       ...(this.requires.length && {
         requires: this.requires.map((r) => canonicalJson([r.tool, r.same.toSorted()])).toSorted(),
       }),
+      ...(settings.sendsOut && { sends_out: true }),
     });
   }
 

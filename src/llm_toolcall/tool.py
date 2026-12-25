@@ -121,7 +121,12 @@ class Tool:
     approver_scopes: frozenset[str] = frozenset()
     audience: str | None = None
     egress: frozenset[str] = frozenset()
+    # What it is given leaves your systems: email, web search, fetching a URL, a webhook.
+    sends_out: bool = False
     sensitive: frozenset[str] = frozenset()
+    # The typed function's own parameters and docstring. None for a raw JSON Schema.
+    signature: inspect.Signature | None = field(default=None, repr=False)
+    doc: str = field(default="", repr=False)
     fingerprint: str = field(init=False)
     _output: TypeAdapter[Any] | None = field(init=False, repr=False)
 
@@ -174,6 +179,8 @@ class Tool:
         }
         if self.requires:  # left out when empty, so that existing pins stay valid
             reviewed["requires"] = sorted([r.tool, sorted(r.same)] for r in self.steps)
+        if self.sends_out:
+            reviewed["sends_out"] = True
         self.fingerprint = digest(reviewed)
 
     @property
@@ -230,6 +237,16 @@ class Tool:
         doc, param_docs = _parse_docstring(inspect.getdoc(fn) or "")
         model, names, ctx_param, sensitive = _build_model(fn, tool_name, param_docs)
 
+        hints = get_type_hints(fn, include_extras=True)
+        signature = inspect.Signature(
+            [
+                p.replace(annotation=hints[p.name])
+                for p in inspect.signature(fn).parameters.values()
+                if p.name != ctx_param
+            ],
+            return_annotation=str,
+        )
+
         def invoke(values: Args, ctx: ToolContext) -> MaybeAwaitable:
             extra = {ctx_param: ctx} if ctx_param else {}
             return fn(**values, **extra)
@@ -246,6 +263,8 @@ class Tool:
             invoke=invoke,
             is_async=inspect.iscoroutinefunction(fn),
             sensitive=frozenset(options.pop("sensitive", ())) | sensitive,
+            signature=signature,
+            doc=description or inspect.getdoc(fn) or "",
             **options,
         )
 

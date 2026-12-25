@@ -11,6 +11,7 @@
 - [Limits](#limits)
 - [Delegated tokens](#delegated-tokens)
 - [Multi-step work](#multi-step-work)
+- [Agent frameworks](#agent-frameworks)
 - [MCP](#mcp)
 - [Load tools on demand](#load-tools-on-demand)
 - [Test and evaluate](#test-and-evaluate)
@@ -92,6 +93,21 @@ Gateway(
 The strictest answer wins: `AUTO < APPROVE < DRY_RUN < DENY`. A rule cannot relax a tier, and a rule
 that raises denies the call. To relax a tier, change `controls`.
 
+### Keep sensitive data in
+
+A search query or an email can carry data out. Mark every tool that passes its arguments outside your
+systems:
+
+```python
+@gateway.tool(tier=RiskTier.READ, owner="web", sends_out=True)
+async def web_search(query: str) -> list[str]: ...
+```
+
+Once a `SENSITIVE_READ` tool has run in the session, such a tool needs approval, so a person sees what
+would leave. `Policy(leak_control=Control.DENY)` blocks it instead. The gateway cannot tell which tools
+send data out, and data that reaches the session another way does not count: pass
+`saw_sensitive=True` for a conversation that already holds some.
+
 ## Approvals
 
 ```python
@@ -104,7 +120,7 @@ result = await session.resume(result.approval_id)
 
 `approver` is a `Principal` from your own login system. Never let the model, or anything it can
 call, reach `approve`. To resume in another process, use a shared store and open the session with the
-same user, agent and `task_id`.
+same user, agent and `task_id`. `resume` never runs a call without its approval.
 
 [`examples/approval_screen.py`](../examples/approval_screen.py) is a small web page for this. Copy it and
 connect your own login. Every value on an approval page may come from the model, so escape it.
@@ -206,7 +222,8 @@ gateway.session(user, agent, budget=Budget(max_calls=30, max_seconds=600, max_sp
 
 Budgets belong to one `Session` object. Rate and spend limits live in the store, and count each user
 of a tool separately unless you say otherwise. By default a session stops after 50 calls, 15 minutes,
-or 3 identical calls.
+or 3 identical calls. After 3 invalid calls in a row to one tool (`max_invalid_calls`), the model is told
+to stop and say what is missing. A valid call always gets through.
 
 ### Shared limits
 
@@ -283,6 +300,19 @@ async with Saga(gateway.session(user, agent, task_id="trip-42")) as saga:
   same code with the same `task_id`; finished steps are replayed.
 - After a crash, do the same. This needs a durable store.
 - After a failure that was undone, start again with a **new** `task_id`.
+
+## Agent frameworks
+
+`session.functions()` returns your tools as plain async functions, with your names, parameters and
+docstrings. Each call goes through the gateway and returns the text for the model. Give names to pick
+some: `session.functions("get_order", "refund_order")`.
+
+- When a call waits for approval, the model is told so and the run goes on. Afterwards look at
+  `gateway.pending_approvals(tenant)`, decide, and call `session.resume(id)`.
+- Use one session per job, with the job's ID as `task_id`, so a second delivery repeats nothing.
+- Run the agent with its async method, such as `ainvoke` in LangChain.
+- Tools from MCP or a raw JSON Schema have no typed function. Use `tool.definition()` and
+  `session.call` for those.
 
 ## MCP
 
@@ -379,6 +409,7 @@ at the descriptions of the two tools first. Re-run it when the model, prompt or 
 
 ```bash
 llm-toolcall inspect app.tools:gateway       # tools, tiers, owners, context cost
+llm-toolcall doctor app.tools:gateway        # exit 1 if the setup is not ready for production
 llm-toolcall lint app.tools:gateway          # advice on tool design
 llm-toolcall lock app.tools:gateway          # write tools.lock.json
 llm-toolcall check app.tools:gateway         # exit 1 if a tool changed
