@@ -1,5 +1,7 @@
 # LLM ToolCall
 
+![Terminal demo: the quickstart, where a refund waits for approval before it runs](docs/demo.gif)
+
 **Let the model propose a tool call. Let ordinary code decide whether it runs.**
 
 A wrong sentence can be corrected. A wrong refund, deletion or email has already happened. This
