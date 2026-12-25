@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from support_tools import AGENT, MANAGER, USER, gateway
 
-from llm_toolcall import Approval, Gateway, Principal
+from llm_toolcall import Approval, Gateway, Principal, Session
 
 T = TypeVar("T")
 MAX_BODY = 10_000
@@ -242,28 +242,36 @@ def make_handler(screen: Screen) -> type[BaseHTTPRequestHandler]:
 # -- The demo: two agents that need a person ----------------------------------------------------
 
 
-async def agent(amount_pence: int) -> None:
+async def ask(amount_pence: int) -> tuple[Session, str]:
+    """An agent asks for a refund, which now waits."""
     session = gateway.session(USER, AGENT)
     arguments = {"order_id": "A-100", "amount_pence": amount_pence}
     result = await session.call("refund_order", arguments)
     assert result.approval_id is not None
+    return session, result.approval_id
+
+
+async def carry_on(session: Session, approval_id: str) -> None:
+    """The agent waits for the decision, then continues."""
     while True:
-        request = await gateway.store.get_approval(result.approval_id)
+        request = await gateway.store.get_approval(approval_id)
         if request is None or request.status != "pending" or request.expires_at <= time.time():
             break
         await asyncio.sleep(0.5)
-    outcome = await session.resume(result.approval_id)
-    print(f"The agent that asked for £{amount_pence / 100:.2f} got: {outcome.to_model_text()}")
+    outcome = await session.resume(approval_id)
+    asked = title(request) if request else approval_id
+    print(f"{asked}. The agent got: {outcome.to_model_text()}")
 
 
 async def main(port: int) -> None:
+    waiting = [await ask(2_500), await ask(1_000)]
     screen = Screen(gateway, MANAGER, asyncio.get_running_loop())
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(screen))
     server.daemon_threads = True
     Thread(target=server.serve_forever, daemon=True).start()
     address = f"http://127.0.0.1:{server.server_port}"
     print(f"Open {address}/login?token={screen.link_token}", flush=True)
-    await asyncio.gather(agent(2_500), agent(1_000))
+    await asyncio.gather(*(carry_on(*w) for w in waiting))
     print("Both agents are done.", flush=True)
     server.shutdown()
 
