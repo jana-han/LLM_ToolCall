@@ -1,5 +1,7 @@
 import asyncio
 import json
+import threading
+import time
 
 import pytest
 from conftest import AGENT, MANAGER, USER, add_write, events, session
@@ -373,6 +375,26 @@ async def test_slow_tools_time_out(gateway):
 
     result = await session(gateway).call("slow")
     assert result.code == "timeout" and events(gateway)[-1]["attempts"] == 2
+
+
+async def test_sync_write_that_outlives_its_timeout_is_held(gateway):
+    done = threading.Event()
+
+    @gateway.tool(
+        tier=RiskTier.REVERSIBLE_WRITE,
+        owner="o",
+        scopes={"tickets:write"},
+        timeout_s=0.05,
+        check_status=lambda args, ctx: NotApplied,  # true now, but the thread runs on
+    )
+    def slow() -> None:
+        """Write slowly."""
+        time.sleep(0.2)
+        done.set()
+
+    result = await session(gateway).call("slow")
+    assert result.status is Status.UNKNOWN
+    assert await asyncio.to_thread(done.wait, 5)
 
 
 async def test_cancelled_write_is_held_as_unknown(gateway):

@@ -1,0 +1,102 @@
+{
+  "name": "llm-toolcall",
+  "version": "0.1.0",
+  "description": "Governed tool calling for LLM agents: the model proposes a call, a deterministic layer decides whether and how it runs.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jana-han/LLM_ToolCall.git",
+    "directory": "typescript"
+  },
+  "keywords": [
+    "llm",
+    "agents",
+    "tool-calling",
+    "function-calling",
+    "mcp",
+    "guardrails",
+    "governance"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./adapters": {
+      "types": "./dist/adapters.d.ts",
+      "default": "./dist/adapters.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "default": "./dist/mcp.js"
+    },
+    "./postgres": {
+      "types": "./dist/postgres.d.ts",
+      "default": "./dist/postgres.js"
+    },
+    "./schema": {
+      "types": "./dist/schema.d.ts",
+      "default": "./dist/schema.js"
+    },
+    "./sqlite": {
+      "types": "./dist/sqlite.d.ts",
+      "default": "./dist/sqlite.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "default": "./dist/testing.js"
+    }
+  },
+  "scripts": {
+    "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "check": "tsc && biome check",
+    "test": "node --test \"test/*.test.ts\"",
+    "prepack": "npm run build && node -e \"for (const f of ['LICENSE','NOTICE']) fs.copyFileSync('../'+f, f)\""
+  },
+  "peerDependencies": {
+    "@modelcontextprotocol/client": "^2.0.0",
+    "@modelcontextprotocol/server": "^2.0.0",
+    "ajv": "^8.12.0",
+    "pg": "^8.0.0",
+    "zod": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@modelcontextprotocol/client": {
+      "optional": true
+    },
+    "@modelcontextprotocol/server": {
+      "optional": true
+    },
+    "ajv": {
+      "optional": true
+    },
+    "pg": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
+    "@biomejs/biome": "^2.6.12",
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@modelcontextprotocol/server": "^2.6.0",
+    "@opentelemetry/api": "^1.9.1",
+    "@opentelemetry/sdk-trace-base": "^2.12.2",
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "ajv": "^8.20.0",
+    "openai": "^7.82.1",
+    "pg": "^8.23.1",
+    "typescript": "^7.1.2",
+    "zod": "^4.6.7"
+  }
+}

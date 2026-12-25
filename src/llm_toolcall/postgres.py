@@ -53,7 +53,8 @@ class PostgresStore(SqlStore):
             min_size=1,
             max_size=max_connections,
             timeout=10,
-            kwargs={"row_factory": dict_row},
+            # Prepared statements break behind a pooler in transaction mode.
+            kwargs={"row_factory": dict_row, "prepare_threshold": None},
             open=True,
         )
         try:

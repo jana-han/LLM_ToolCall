@@ -487,6 +487,7 @@ class Session:
             last = attempt > tool.retries
             delay = random.uniform(0.5, 1) * min(_BACKOFF_CAP_S, _BACKOFF_BASE_S * 2**attempt)
             lease.effects_possible = write
+            began = time.monotonic()
             try:
                 # Fresh values each time, so a tool cannot change what a retry sends.
                 values = tool.validate(args.canonical).values
@@ -511,7 +512,10 @@ class Session:
                 return await self._after_unknown(tool, args, ctx, lease)
             except (asyncio.TimeoutError, TimeoutError):
                 if write:
-                    return await self._after_unknown(tool, args, ctx, lease)
+                    # Python cannot stop a thread, so a sync tool that ran out of time runs on.
+                    out_of_time = time.monotonic() - began >= tool.timeout_s - 0.02
+                    running = out_of_time and not tool.is_async
+                    return await self._after_unknown(tool, args, ctx, lease, running)
                 if last:
                     raise _Refusal(
                         Status.ERROR,
@@ -533,13 +537,18 @@ class Session:
         raise AssertionError("unreachable")
 
     async def _after_unknown(
-        self, tool: Tool, args: Validated, ctx: ToolContext, lease: _Lease
+        self,
+        tool: Tool,
+        args: Validated,
+        ctx: ToolContext,
+        lease: _Lease,
+        still_running: bool = False,
     ) -> Any:
         """Never repeat a write blindly: ask the target system what happened."""
         outcome = await self._check_status(tool, args, ctx)
         if isinstance(outcome, Applied):
             return outcome.result
-        if outcome is None:
+        if outcome is None or still_running:  # "not applied" proves nothing while it runs on
             raise self._unknown_refusal()
         lease.effects_possible = False
         raise _Refusal(

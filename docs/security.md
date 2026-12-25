@@ -30,7 +30,7 @@ can do.
 
 - **Direct calls.** Decorated functions remain ordinary functions. Calling one directly, or giving
   the agent a shell, bypasses everything here.
-- **Same-process code.** Python offers no isolation inside a process. Run model-written code in a
+- **Same-process code.** Neither Python nor Node.js isolates code inside a process. Run model-written code in a
   sandbox that can reach your systems only through the gateway.
 - **Network egress.** `ctx.check_egress(url)` helps honest tool code and does not cover redirects or
   DNS. Enforce destinations on the network as well.
@@ -42,6 +42,7 @@ can do.
 - **Approver identity and fatigue.** Authenticate approvers yourself, and keep approval for actions
   that matter.
 - **Data at rest.** The store holds arguments, including sensitive ones, and results. `SqliteStore`
-  creates its file readable only by its owner and does not encrypt it.
+  creates its file readable only by its owner and does not encrypt it. For `PostgresStore`, give the
+  tables to the gateway's role alone: whoever can write to them can approve calls.
 - **Audit completeness.** Removing the newest lines of a file cannot be detected. Ship events
   elsewhere as well.

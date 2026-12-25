@@ -35,6 +35,15 @@ jobs:
         include:
           - python: "3.10"
             extras: "" # the core must work with pydantic alone
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
+    env:
+      TEST_POSTGRES_URL: ${{ matrix.extras && 'postgresql://postgres@127.0.0.1/postgres' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,3 +53,37 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked ${{ matrix.extras }}
       - run: uv run --no-sync pytest --cov=llm_toolcall
+
+  typescript:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
+    env:
+      TEST_POSTGRES_URL: postgresql://postgres@127.0.0.1/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - run: npm ci
+        working-directory: typescript
+      - run: npm run check
+        working-directory: typescript
+      - run: npm test
+        working-directory: typescript
+      - run: npm pack
+        working-directory: typescript
+      - name: Both languages share one database
+        run: uv run --locked --all-extras pytest tests/test_interop.py
