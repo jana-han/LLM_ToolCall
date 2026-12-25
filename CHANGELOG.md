@@ -1,6 +1,6 @@
 # Changelog
 
-## Python 0.2.0 (unreleased)
+## Python 0.2.0
 
 - `PostgresStore` shares state between several hosts. Install the `postgres` extra.
 - A sync write that runs past its timeout is held as `unknown` unless `check_status` finds it

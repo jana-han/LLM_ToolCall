@@ -18,7 +18,7 @@ uses trusted publishing, so there is no token to store or leak.
    | Workflow name | `release.yml` |
    | Environment name | `pypi` |
 
-The first release creates the project. Until then the name is not reserved.
+This is done: the first release created the project.
 
 ## Once: npm
 
@@ -44,8 +44,8 @@ before the next release.
 3. Tag that commit. The tag must match the version, or the release stops.
 
 ```bash
-git tag python-v0.2.0
-git push origin python-v0.2.0
+git tag python-v0.2.1
+git push origin python-v0.2.1
 ```
 
 Use `typescript-v0.1.1` for npm. A published version can never be replaced, only followed by a new
