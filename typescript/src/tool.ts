@@ -28,6 +28,27 @@ export class NotApplied {
 export const NOT_APPLIED: NotApplied = Object.freeze(new NotApplied());
 export type WriteStatus = Applied | NotApplied | undefined;
 
+export interface LimitScope {
+  windowMs: number;
+  /**
+   * Who shares the limit. A user or agent is counted within its tenant; `everyone` spans tenants.
+   * Default `user`.
+   */
+  per?: "user" | "agent" | "tenant" | "everyone";
+  /**
+   * Tools whose limits name the same group share one count, such as all tools that call the same
+   * provider. Give each of them the same limit. Default: each tool has its own count.
+   */
+  group?: string;
+}
+export interface RateLimit extends LimitScope {
+  calls: number;
+}
+export interface SpendLimit extends LimitScope {
+  amount: Amount;
+}
+const PER: readonly unknown[] = [undefined, "user", "agent", "tenant", "everyone"];
+
 /** Everything about a tool except its input and function. `A` is the type of its arguments. */
 export interface ToolSettings<A> {
   name: string;
@@ -53,10 +74,10 @@ export interface ToolSettings<A> {
   compensate?: (args: A, result: any) => { tool: string; args: JsonObject };
   cost?: (args: A) => Amount;
   maxCostPerCall?: Amount;
-  /** Per user and tool. */
-  rateLimit?: { calls: number; windowMs: number };
-  /** Per user and tool. */
-  spendLimit?: { amount: Amount; windowMs: number };
+  /** One limit, or several that must all have room. Per user and tool unless `per` says who. */
+  rateLimit?: RateLimit | readonly RateLimit[];
+  /** As `rateLimit`, for money. Needs `cost`. */
+  spendLimit?: SpendLimit | readonly SpendLimit[];
   approverScopes?: readonly string[];
   /** Ask the token provider for a token bound to this audience. */
   audience?: string;
@@ -89,6 +110,8 @@ export class Tool {
   readonly scopes: readonly string[];
   readonly timeoutMs: number;
   readonly retries: number;
+  readonly rateLimits: readonly RateLimit[];
+  readonly spendLimits: readonly SpendLimit[];
   readonly inputSchema: JsonSchema;
   readonly validate: (raw: unknown) => Validated;
   readonly run: (args: any, ctx: ToolContext) => unknown;
@@ -122,6 +145,17 @@ export class Tool {
     this.retries = settings.retries ?? 2;
     if (!(this.timeoutMs > 0) || !Number.isInteger(this.retries) || this.retries < 0) {
       refuse("timeoutMs must be positive and retries a whole number");
+    }
+    this.rateLimits = [settings.rateLimit ?? []].flat();
+    this.spendLimits = [settings.spendLimit ?? []].flat();
+    for (const limits of [this.rateLimits, this.spendLimits]) {
+      if (limits.some((x) => !PER.includes(x.per))) {
+        refuse("per must be user, agent, tenant or everyone");
+      }
+      const counts = limits.map((x) =>
+        canonicalJson([x.per ?? "user", x.group ?? null, x.windowMs]),
+      );
+      if (new Set(counts).size < counts.length) refuse("two limits would share one count");
     }
     this.inputSchema = inputSchema;
     this.validate = validate;

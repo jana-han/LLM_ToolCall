@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from llm_toolcall import Agent, Gateway, MemoryAudit, Principal, RateLimit, RiskTier
+
 TYPESCRIPT = Path(__file__).parent.parent / "typescript"
 POSTGRES = os.environ.get("TEST_POSTGRES_URL")
 pytestmark = pytest.mark.skipif(
@@ -43,8 +45,32 @@ await pool.end();
 """
 
 
-def typescript(step: str, key: str) -> str:
-    command = ["node", "--input-type=module-typescript", "-e", SCRIPT, step, key]
+LIMITED = """
+import pg from "pg";
+import { z } from "zod";
+import { Gateway } from "./src/index.ts";
+import { PostgresStore } from "./src/postgres.ts";
+const [, key] = process.argv.slice(1);
+const pool = new pg.Pool({ connectionString: process.env.TEST_POSTGRES_URL });
+const gateway = new Gateway({ store: await PostgresStore.create(pool), audit: { write() {} } });
+const codes = [];
+for (const per of ["user", "agent", "tenant", "everyone"]) {
+  gateway.tool({
+    name: per, description: "Look up.", tier: 0, owner: "o", input: z.object({}), run: () => 1,
+    rateLimit: { calls: 1, windowMs: 60_000, per, group: key + per },
+  });
+  const session = gateway.session({
+    principal: { id: "u", scopes: [], tenant: "t" }, agent: { id: "a", scopes: [] },
+  });
+  codes.push((await session.call(per, {})).code);
+}
+console.log(JSON.stringify(codes));
+await pool.end();
+"""
+
+
+def typescript(step: str, key: str, script: str = SCRIPT) -> str:
+    command = ["node", "--input-type=module-typescript", "-e", script, step, key]
     return subprocess.run(
         command, cwd=TYPESCRIPT, check=True, capture_output=True, text=True, timeout=30
     ).stdout
@@ -70,3 +96,24 @@ async def test_python_can_decide_what_typescript_asked():
         "t",
     )
     assert reservation is None  # 1.5 from one side and 0.5 from the other fill the limit of 2
+
+
+async def test_both_languages_draw_on_the_same_shared_limits():
+    from llm_toolcall.postgres import PostgresStore
+
+    key = uuid.uuid4().hex
+    assert json.loads(typescript("", key, LIMITED)) == [""] * 4
+    gateway = Gateway(store=PostgresStore(POSTGRES), audit=MemoryAudit())
+    session = gateway.session(Principal("u", tenant="t"), Agent("a"))
+    for per in ("user", "agent", "tenant", "everyone"):
+
+        @gateway.tool(
+            name=per, tier=RiskTier.READ, owner="o",
+            rate_limit=RateLimit(1, 60, per=per, group=key + per),
+        )  # fmt: skip
+        async def look() -> int:
+            """Look up."""
+            return 1
+
+        assert (await session.call(per)).code == "rate_limit", per
+    gateway.store.close()

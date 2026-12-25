@@ -382,6 +382,81 @@ test("rate limits are per user and window", async () => {
   assert.equal(await call(), "");
 });
 
+test("a limit can be shared by agent, tenant or everyone", async () => {
+  const others = {
+    user: { principal: { ...USER, id: "user-2" } },
+    agent: { agent: { ...AGENT, id: "bot-2" } },
+    tenant: {
+      principal: { ...USER, id: "user-2", tenant: "globex" },
+      agent: { ...AGENT, id: "b" },
+    },
+  };
+  const shared = {
+    user: ["agent"],
+    agent: ["user"],
+    tenant: ["user", "agent"],
+    everyone: ["user", "agent", "tenant"],
+  };
+  for (const [per, blocked] of Object.entries(shared)) {
+    for (const [name, other] of Object.entries(others)) {
+      const { gateway } = setup();
+      const rateLimit = [
+        { calls: 1, windowMs: 1000, per: per as "user" },
+        { calls: 9, windowMs: 9000 },
+      ];
+      addRead(gateway, { rateLimit });
+      assert.equal((await session(gateway).call("get_customer", { id: "1" })).code, "");
+      const { code } = await session(gateway, other).call("get_customer", { id: "1" });
+      assert.equal(code, blocked.includes(name) ? "rate_limit" : "", `${per}, other ${name}`);
+    }
+  }
+});
+
+test("tools in a group share a limit", async () => {
+  const { gateway } = setup();
+  const rateLimit = { calls: 2, windowMs: 1000, per: "everyone", group: "stripe" } as const;
+  for (const name of ["charge", "lookup"]) addWrite(gateway, { name, rateLimit });
+  const codes: string[] = [];
+  for (const name of ["charge", "lookup", "charge"]) {
+    codes.push((await session(gateway).call(name, { title: "a" })).code);
+  }
+  assert.deepEqual(codes, ["", "", "rate_limit"]);
+});
+
+test("a call refused by one limit uses up no other", async () => {
+  const { gateway } = setup();
+  addWrite(gateway, {
+    cost: ({ title }) => title,
+    rateLimit: { calls: 2, windowMs: 1000, per: "tenant" },
+    spendLimit: [
+      { amount: 10, windowMs: 1000 },
+      { amount: 12, windowMs: 1000, per: "everyone" },
+    ],
+  });
+  const code = async (title: string, id: string) =>
+    (await session(gateway, { principal: { ...USER, id } }).call("create_ticket", { title })).code;
+  assert.equal(await code("8", "a"), "");
+  assert.equal(await code("5", "b"), "spend_limit");
+  assert.equal(await code("4", "b"), "");
+  assert.equal(await code("0", "b"), "rate_limit");
+});
+
+test("a plain limit keeps its key from 0.1.0, and unclear limits are refused", async () => {
+  const { gateway } = setup();
+  addRead(gateway, { rateLimit: { calls: 1, windowMs: 1000 } });
+  await gateway.store.reserve(
+    '["rate","acme","user-1","get_customer"]',
+    10n ** 12n,
+    10n ** 12n,
+    1000,
+  );
+  assert.equal((await session(gateway).call("get_customer", { id: "1" })).code, "rate_limit");
+  const limit = { calls: 1, windowMs: 1000 };
+  assert.throws(() => addWrite(gateway, { rateLimit: [limit, limit] }), /share one count/);
+  const team = { ...limit, per: "team" as "user" };
+  assert.throws(() => addWrite(gateway, { rateLimit: team }), /per must be/);
+});
+
 test("spend limits are exact, and hold for parallel calls", async () => {
   const { gateway } = setup();
   const done = addWrite(gateway, {

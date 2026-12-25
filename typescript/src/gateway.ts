@@ -14,6 +14,7 @@ import { type Approval, MemoryStore, type Store } from "./store.ts";
 import {
   Applied,
   defineTool,
+  type LimitScope,
   NotApplied,
   type Tool,
   type ToolOptions,
@@ -796,12 +797,18 @@ export class Session {
 
   async #reserve(tool: Tool, cost: bigint | undefined): Promise<{ kind: string; id: string }[]> {
     const { store } = this.gateway;
-    const { rateLimit, spendLimit } = tool.settings;
+    const { rateLimits, spendLimits } = tool;
     const { maxSpend } = this.budget;
     const held: { kind: string; id: string }[] = [];
-    const take = async (kind: string, units: bigint, limit: bigint, windowMs: number) => {
-      const who = [kind, this.principal.tenant ?? "", this.principal.id, tool.name];
-      const id = await store.reserve(canonicalJson(who), units, limit, windowMs);
+    const take = async (
+      kind: string,
+      units: bigint,
+      most: bigint,
+      limit: LimitScope,
+      alone: boolean,
+    ) => {
+      const key = this.#limitKey(kind, tool, limit, alone);
+      const id = await store.reserve(key, units, most, limit.windowMs);
       if (id === undefined) {
         for (const h of held) await store.unreserve(h.id);
         throw new Refusal(
@@ -819,17 +826,35 @@ export class Session {
     // Taken before the first await, so parallel calls cannot both fit.
     this.#spent += cost ?? 0n;
     try {
-      if (rateLimit) {
-        await take("rate", toUnits(1), toUnits(rateLimit.calls), rateLimit.windowMs);
+      for (const rate of rateLimits) {
+        await take("rate", toUnits(1), toUnits(rate.calls), rate, rateLimits.length === 1);
       }
-      if (spendLimit && cost) {
-        await take("spend", cost, toUnits(spendLimit.amount), spendLimit.windowMs);
+      for (const spend of cost ? spendLimits : []) {
+        await take("spend", cost!, toUnits(spend.amount), spend, spendLimits.length === 1);
       }
     } catch (error) {
       this.#spent -= cost ?? 0n;
       throw error;
     }
     return held;
+  }
+
+  /** Names the count that a limit draws on. The Python package builds the same keys. */
+  #limitKey(kind: string, tool: Tool, limit: LimitScope, alone: boolean): string {
+    const { id: user, tenant = "" } = this.principal;
+    const { per = "user", group } = limit;
+    // The key that 0.1.0 used, so an upgrade does not reset what was already used.
+    if (alone && per === "user" && group === undefined) {
+      return canonicalJson([kind, tenant, user, tool.name]);
+    }
+    const who = {
+      user: [tenant, user],
+      agent: [tenant, this.agent.id],
+      tenant: [tenant],
+      everyone: [],
+    }[per];
+    const what = group === undefined ? ["tool", tool.name] : ["group", group];
+    return canonicalJson([kind, per, what, Math.round(limit.windowMs), who]);
   }
 
   async #token(tool: Tool): Promise<Token> {

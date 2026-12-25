@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, get_args, get_type_hints
+from typing import Any, Literal, get_args, get_type_hints
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, create_model
 from pydantic.fields import FieldInfo
@@ -36,20 +36,32 @@ class NotApplied:
     """Returned by ``check_status`` when the write definitely did not take effect."""
 
 
+Per = Literal["user", "agent", "tenant", "everyone"]
+"""Who shares a limit. A user or agent is counted within its tenant; ``everyone`` spans tenants."""
+
+
 @dataclass(frozen=True)
 class RateLimit:
-    """At most ``calls`` per user and tool within ``per_seconds``."""
+    """At most ``calls`` within ``per_seconds``, for each user of a tool unless ``per`` says who.
+
+    Tools whose limits name the same ``group`` share one count, such as all tools that call the
+    same provider. Give each of them the same limit.
+    """
 
     calls: int
     per_seconds: float = 60
+    per: Per = "user"
+    group: str | None = None
 
 
 @dataclass(frozen=True)
 class SpendLimit:
-    """At most ``amount`` per user and tool within ``per_seconds``."""
+    """At most ``amount`` within ``per_seconds``. ``per`` and ``group`` work as in RateLimit."""
 
     amount: Decimal | int | str
     per_seconds: float = 86_400
+    per: Per = "user"
+    group: str | None = None
 
 
 @dataclass(frozen=True)
@@ -86,8 +98,9 @@ class Tool:
     compensate: Callable[[Args, Any], tuple[str, Args]] | None = None
     cost: Callable[[Args], Decimal | int | str] | None = None
     max_cost_per_call: Decimal | int | str | None = None
-    rate_limit: RateLimit | None = None
-    spend_limit: SpendLimit | None = None
+    # One limit, or several that must all have room.
+    rate_limit: RateLimit | Sequence[RateLimit] | None = None
+    spend_limit: SpendLimit | Sequence[SpendLimit] | None = None
     approver_scopes: frozenset[str] = frozenset()
     audience: str | None = None
     egress: frozenset[str] = frozenset()
@@ -115,6 +128,11 @@ class Tool:
             raise ConfigurationError(f"{self.name}: spend controls need a cost function")
         if self.timeout_s <= 0 or self.retries < 0:
             raise ConfigurationError(f"{self.name}: timeout must be positive, retries >= 0")
+        for limits in (self.rate_limits, self.spend_limits):
+            if any(limit.per not in get_args(Per) for limit in limits):
+                raise ConfigurationError(f"{self.name}: per must be one of {get_args(Per)}")
+            if len({(x.per, x.group, x.per_seconds) for x in limits}) < len(limits):
+                raise ConfigurationError(f"{self.name}: two limits would share one count")
         # Everything a reviewer approved about this tool. A change needs a new review.
         self.fingerprint = digest(
             {
@@ -128,6 +146,16 @@ class Tool:
                 "egress": sorted(self.egress),
             }
         )
+
+    @property
+    def rate_limits(self) -> tuple[RateLimit, ...]:
+        limit = self.rate_limit
+        return (limit,) if isinstance(limit, RateLimit) else tuple(limit or ())
+
+    @property
+    def spend_limits(self) -> tuple[SpendLimit, ...]:
+        limit = self.spend_limit
+        return (limit,) if isinstance(limit, SpendLimit) else tuple(limit or ())
 
     def definition(self) -> dict[str, Any]:
         """Provider-neutral definition: name, description and JSON Schema."""

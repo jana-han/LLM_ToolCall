@@ -144,7 +144,7 @@ Other languages can use governed tools through MCP.
 | **Approvals** | Bound to the exact arguments, user, task and tool version. Single use, and they expire. |
 | **Safe retries** | The gateway creates the idempotency key. A write with an unclear outcome is checked, never blindly repeated. |
 | **Prompt injection** | Once untrusted content enters a session, its reversible writes need approval too. |
-| **Limits** | Caps on calls, time, spend, rate and repeated identical calls. |
+| **Limits** | Caps on calls, time, spend, rate and repeated identical calls, for each user or shared by a tenant, everyone or several tools. |
 | **Supply chain** | Tool fingerprints can be pinned, so a changed MCP description is refused. |
 | **Multi-step work** | `Saga` undoes finished steps on failure, and resumes after a crash or an approval. |
 | **Wrong tool chosen** | A selection test measures how often your model picks the right tool, without running any. |

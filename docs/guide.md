@@ -143,8 +143,40 @@ gateway.session(user, agent, budget=Budget(max_calls=30, max_seconds=600, max_sp
               cost=lambda a: a["amount"], max_cost_per_call=50, spend_limit=SpendLimit(500))
 ```
 
-Budgets belong to one `Session` object. Rate and spend limits are per user and tool, and live in the
-store. By default a session stops after 50 calls, 15 minutes, or 3 identical calls.
+Budgets belong to one `Session` object. Rate and spend limits live in the store, and count each user
+of a tool separately unless you say otherwise. By default a session stops after 50 calls, 15 minutes,
+or 3 identical calls.
+
+### Shared limits
+
+A provider that allows 100 calls a minute does not care which user made them. `per` says who shares a
+limit, and tools that name the same `group` share one count:
+
+```python
+STRIPE = RateLimit(100, per_seconds=60, per="everyone", group="stripe")
+
+@gateway.tool(..., rate_limit=[RateLimit(10, per_seconds=60), STRIPE])  # 10 per user, 100 in all
+async def refund_order(...): ...
+
+@gateway.tool(..., rate_limit=STRIPE)
+async def find_payment(...): ...
+```
+
+| `per` | One count for |
+| --- | --- |
+| `"user"` (default) | Each user in a tenant |
+| `"agent"` | Each agent in a tenant, whoever it acts for |
+| `"tenant"` | Each tenant |
+| `"everyone"` | All tenants together |
+
+- `SpendLimit` takes the same two options, so a tenant can have a daily total for all refunds.
+- When you give several limits, all must have room. A call refused by one uses up none of the others.
+- Several hosts share counts only through a shared store, such as `PostgresStore`. Python and
+  TypeScript services then share them too.
+- The gateway counts calls, not attempts: a call with 2 retries can reach the provider 3 times. Set
+  the limit below the provider's own, or set `retries=0`.
+- One busy user can use up a shared limit. Keep a limit per user beside it.
+- Changing `per`, `group` or `per_seconds` starts a new count.
 
 ## Shared state
 

@@ -2,6 +2,7 @@ import asyncio
 import json
 import threading
 import time
+from decimal import Decimal
 
 import pytest
 from conftest import AGENT, MANAGER, USER, add_write, events, session
@@ -475,6 +476,79 @@ async def test_rate_limit_is_per_user_and_window(gateway, clock):
     assert (await other.call("create_ticket", {"title": "a"})).ok
     clock.now += 61
     assert (await session(gateway).call("create_ticket", {"title": "a"})).ok
+
+
+@pytest.mark.parametrize(
+    "per,shared_with",
+    [
+        ("user", {"other agent"}),
+        ("agent", {"other user"}),
+        ("tenant", {"other user", "other agent"}),
+        ("everyone", {"other user", "other agent", "other tenant"}),
+    ],
+)
+async def test_who_shares_a_limit(per, shared_with):
+    others = {
+        "other user": (Principal("user-2", USER.scopes, "acme"), AGENT),
+        "other agent": (USER, Agent("bot-2", AGENT.scopes)),
+        "other tenant": (Principal("user-2", USER.scopes, "globex"), Agent("b3", AGENT.scopes)),
+    }
+    for name, (user, agent) in others.items():
+        gw = Gateway(audit=MemoryAudit())
+        # The second limit only shows that several can be set at once.
+        done = add_write(gw, rate_limit=[RateLimit(1, 60, per=per), RateLimit(9, 3600)])
+        assert (await session(gw).call("create_ticket", {"title": "a"})).ok
+        result = await gw.session(user, agent).call("create_ticket", {"title": "b"})
+        assert result.code == ("rate_limit" if name in shared_with else ""), name
+        assert len(done) == (1 if name in shared_with else 2)
+
+
+async def test_tools_in_a_group_share_a_limit(clock):
+    gw = Gateway(audit=MemoryAudit(), clock=clock)
+    provider = RateLimit(2, 60, per="everyone", group="stripe")
+    for name in ("charge", "lookup"):
+        add_write(gw, name=name, rate_limit=provider)
+    add_write(gw, name="stripe", rate_limit=RateLimit(2, 60, per="everyone"))
+    codes = [
+        (await session(gw).call(n, {"title": "a"})).code
+        for n in ("charge", "lookup", "charge", "stripe")
+    ]
+    assert codes == ["", "", "rate_limit", ""]  # a tool named like the group is separate
+    clock.now += 61
+    assert (await session(gw).call("lookup", {"title": "a"})).ok
+
+
+async def test_a_call_refused_by_one_limit_uses_up_no_other():
+    gw = Gateway(audit=MemoryAudit())
+    add_write(
+        gw,
+        cost=lambda a: int(a["title"]),
+        rate_limit=[RateLimit(2), RateLimit(2, per="tenant")],
+        spend_limit=[SpendLimit(10), SpendLimit(12, per="everyone")],
+    )
+
+    async def code(title, user=USER):
+        return (await gw.session(user, AGENT).call("create_ticket", {"title": title})).code
+
+    other = Principal("user-2", USER.scopes, "acme")
+    assert await code("8") == ""
+    assert await code("5", other) == "spend_limit"  # 13 of 12 in total
+    assert await code("4", other) == ""  # neither the refused money nor the call was kept
+    assert await code("0", other) == "rate_limit"
+
+
+async def test_a_plain_limit_keeps_its_key_from_0_2_0():
+    gw = Gateway(audit=MemoryAudit())
+    add_write(gw, rate_limit=RateLimit(1))
+    await gw.store.reserve('["rate","acme","user-1","create_ticket"]', Decimal(1), Decimal(1), 60)
+    assert (await session(gw).call("create_ticket", {"title": "a"})).code == "rate_limit"
+
+
+def test_unclear_limits_are_refused(gateway):
+    with pytest.raises(ConfigurationError, match="per must be"):
+        add_write(gateway, rate_limit=RateLimit(1, per="team"))
+    with pytest.raises(ConfigurationError, match="share one count"):
+        add_write(gateway, rate_limit=[RateLimit(1), RateLimit(2)])
 
 
 async def test_spend_limits(clock):

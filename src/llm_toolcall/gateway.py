@@ -27,7 +27,7 @@ from .policy import Budget, Control, Decision, Policy, PolicyRequest
 from .registry import Registry, search_tools
 from .screening import Screener
 from .store import Approval, SqliteStore, Store
-from .tool import Applied, Args, NotApplied, Tool, Validated
+from .tool import Applied, Args, NotApplied, RateLimit, SpendLimit, Tool, Validated
 from .tracing import finish_span, tool_span
 from .types import (
     Agent,
@@ -678,10 +678,12 @@ class Session:
     async def _reserve(self, tool: Tool, cost: Decimal | None) -> list[tuple[str, str]]:
         store = self.gateway.store
         held: list[tuple[str, str]] = []
-        who = [self.principal.tenant, self.principal.id, tool.name]
 
-        async def take(kind: str, amount: Decimal, limit: Decimal, window: float) -> None:
-            got = await store.reserve(canonical_json([kind, *who]), amount, limit, window)
+        async def take(
+            kind: str, amount: Decimal, most: Any, limit: RateLimit | SpendLimit, alone: bool
+        ) -> None:
+            key = self._limit_key(kind, tool, limit, alone)
+            got = await store.reserve(key, amount, Decimal(str(most)), limit.per_seconds)
             if got is None:
                 for _, reservation in held:
                     await store.unreserve(reservation)
@@ -699,14 +701,31 @@ class Session:
         # Taken before the first await below, so parallel calls cannot both fit.
         self.spent += cost or 0
         try:
-            if rate := tool.rate_limit:
-                await take("rate", Decimal(1), Decimal(rate.calls), rate.per_seconds)
-            if (spend := tool.spend_limit) and cost:
-                await take("spend", cost, Decimal(str(spend.amount)), spend.per_seconds)
+            rates, spends = tool.rate_limits, tool.spend_limits if cost else ()
+            for rate in rates:
+                await take("rate", Decimal(1), rate.calls, rate, len(rates) == 1)
+            for spend in spends:
+                await take("spend", cost or Decimal(0), spend.amount, spend, len(spends) == 1)
         except BaseException:
             self.spent -= cost or 0
             raise
         return held
+
+    def _limit_key(self, kind: str, tool: Tool, limit: RateLimit | SpendLimit, alone: bool) -> str:
+        """Names the count that a limit draws on. The TypeScript package builds the same keys."""
+        tenant, user = self.principal.tenant, self.principal.id
+        if alone and limit.per == "user" and limit.group is None:
+            # The key that 0.2.0 used, so an upgrade does not reset what was already used.
+            return canonical_json([kind, tenant, user, tool.name])
+        who = {
+            "user": [tenant, user],
+            "agent": [tenant, self.agent.id],
+            "tenant": [tenant],
+            "everyone": [],
+        }[limit.per]
+        what = ["tool", tool.name] if limit.group is None else ["group", limit.group]
+        window_ms = round(limit.per_seconds * 1000)
+        return canonical_json([kind, limit.per, what, window_ms, who])
 
     async def _token(self, tool: Tool) -> Token:
         gw = self.gateway

@@ -11,8 +11,8 @@ use case. Real use decides what moves up.
   themselves.
 - **An example approval screen.** A small web page that lists waiting calls and approves or rejects
   them. Today you build this from `pending_approvals`, `approve` and `reject`.
-- **The refund demo with a live model**, repeated enough times to publish pass^k results. The current
-  demo uses a scripted model.
+- **Live-model results.** Run the tool selection test and the refund demo against real models, often
+  enough to publish pass^k. So far they have only run against scripted ones.
 - **The refund demo in TypeScript.**
 
 ## Next: easier to run in production
