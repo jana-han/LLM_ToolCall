@@ -402,7 +402,7 @@ async def test_restart_replays_finished_work_and_holds_interrupted_work(tmp_path
     crashed = await session(first, task_id="t1").call("create_ticket", {"title": "b"})
     await first.store.resolve(crashed.idempotency_key, False, None)
     first.store._db.execute(  # as if the process died in the middle of "b"
-        "UPDATE writes SET state='in_progress', lease_until=? WHERE key=?",
+        "UPDATE llm_toolcall_writes SET state='in_progress', lease_until=? WHERE key=?",
         (clock.now + 10, crashed.idempotency_key),
     )
     first.store.close()

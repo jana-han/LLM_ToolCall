@@ -1,7 +1,7 @@
 """Durable state: idempotency records, approvals and usage windows.
 
-``SqliteStore`` suits one host. For several hosts, implement the ``Store`` protocol on your shared
-database; each method must be atomic.
+``SqliteStore`` suits one host. For several, use ``PostgresStore`` from ``llm_toolcall.postgres``,
+or implement the ``Store`` protocol on another shared database; each method must be atomic.
 """
 
 from __future__ import annotations
@@ -10,11 +10,10 @@ import json
 import os
 import sqlite3
 import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypeVar
 
 from .types import Clock, default_clock, new_id
 
@@ -85,22 +84,202 @@ class Store(Protocol):
     async def unreserve(self, reservation: str) -> None: ...
 
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS writes (
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS llm_toolcall_writes (
   key TEXT PRIMARY KEY, state TEXT NOT NULL, token TEXT NOT NULL,
-  lease_until REAL NOT NULL, result TEXT);
-CREATE TABLE IF NOT EXISTS approvals (
+  lease_until DOUBLE PRECISION NOT NULL, result TEXT);
+CREATE TABLE IF NOT EXISTS llm_toolcall_approvals (
   id TEXT PRIMARY KEY, binding TEXT NOT NULL, tenant TEXT NOT NULL, status TEXT NOT NULL,
-  expires_at REAL NOT NULL, approver TEXT NOT NULL, note TEXT NOT NULL, body TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS approvals_binding ON approvals (binding);
-CREATE TABLE IF NOT EXISTS usage (
-  id TEXT PRIMARY KEY, key TEXT NOT NULL, amount TEXT NOT NULL, expires_at REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS usage_key ON usage (key);
+  created_at DOUBLE PRECISION NOT NULL, expires_at DOUBLE PRECISION NOT NULL,
+  approver TEXT NOT NULL, note TEXT NOT NULL, body TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS llm_toolcall_approvals_binding ON llm_toolcall_approvals (binding);
+CREATE INDEX IF NOT EXISTS llm_toolcall_approvals_tenant ON llm_toolcall_approvals (tenant, status);
+CREATE TABLE IF NOT EXISTS llm_toolcall_usage (
+  id TEXT PRIMARY KEY, key TEXT NOT NULL, amount TEXT NOT NULL,
+  expires_at DOUBLE PRECISION NOT NULL);
+CREATE INDEX IF NOT EXISTS llm_toolcall_usage_key ON llm_toolcall_usage (key);
 """
 
+T = TypeVar("T")
 
-class SqliteStore:
-    """SQLite-backed store. The default ``":memory:"`` is lost when the process ends."""
+
+class Database(Protocol):
+    """One open transaction. SQL uses ``?`` placeholders; rows are mappings."""
+
+    def rows(self, sql: str, args: Sequence[Any]) -> list[Any]: ...
+    def change(self, sql: str, args: Sequence[Any]) -> int:
+        """Run a statement and return how many rows it touched."""
+
+
+class SqlStore:
+    """The store's logic, shared by every SQL database.
+
+    A subclass supplies :meth:`_run`: call ``work(database, now)`` in one transaction, so that no
+    other transaction with the same ``lock`` runs at the same time, and roll back if it raises.
+    """
+
+    async def _run(self, lock: str, work: Callable[[Database, float], T]) -> T:
+        raise NotImplementedError
+
+    async def claim(self, key: str, lease_s: float) -> Claim:
+        token = new_id("lease")
+
+        def work(db: Database, now: float) -> Claim:
+            row = _first(db.rows("SELECT * FROM llm_toolcall_writes WHERE key=?", (key,)))
+            if row and row["state"] == "succeeded":
+                return Claim("succeeded", result=json.loads(row["result"]))
+            if row and row["state"] == "in_progress" and row["lease_until"] > now:
+                return Claim("in_progress")
+            db.change("DELETE FROM llm_toolcall_writes WHERE key=?", (key,))
+            db.change(
+                "INSERT INTO llm_toolcall_writes (key, state, token, lease_until) "
+                "VALUES (?, 'in_progress', ?, ?)",
+                (key, token, now + lease_s),
+            )
+            return Claim("unknown" if row else "acquired", token)
+
+        return await self._run(key, work)
+
+    async def complete(self, key: str, token: str, result: Any) -> None:
+        await self._settle(key, token, "succeeded", json.dumps(result))
+
+    async def mark_unknown(self, key: str, token: str) -> None:
+        await self._settle(key, token, "unknown", None)
+
+    async def _settle(self, key: str, token: str, state: str, result: str | None) -> None:
+        sql = (
+            "UPDATE llm_toolcall_writes SET state=?, result=? "
+            "WHERE key=? AND token=? AND state='in_progress'"
+        )
+        await self._run(key, lambda db, now: db.change(sql, (state, result, key, token)))
+
+    async def release(self, key: str, token: str) -> None:
+        sql = "DELETE FROM llm_toolcall_writes WHERE key=? AND token=? AND state='in_progress'"
+        await self._run(key, lambda db, now: db.change(sql, (key, token)))
+
+    async def resolve(self, key: str, applied: bool, result: Any) -> bool:
+        def work(db: Database, now: float) -> bool:
+            row = _first(db.rows("SELECT * FROM llm_toolcall_writes WHERE key=?", (key,)))
+            stuck = row and (
+                row["state"] == "unknown"
+                or (row["state"] == "in_progress" and row["lease_until"] <= now)
+            )
+            if stuck and applied:
+                db.change(
+                    "UPDATE llm_toolcall_writes SET state='succeeded', result=? WHERE key=?",
+                    (json.dumps(result), key),
+                )
+            elif stuck:
+                db.change("DELETE FROM llm_toolcall_writes WHERE key=?", (key,))
+            return bool(stuck)
+
+        return await self._run(key, work)
+
+    async def request_approval(self, approval: Approval) -> Approval:
+        def work(db: Database, now: float) -> Approval:
+            if live := _live(db, now, approval.binding):
+                return live
+            body = {k: v for k, v in approval.__dict__.items() if k not in _COLUMNS}
+            values = [getattr(approval, name) for name in _COLUMNS]
+            db.change(
+                f"INSERT INTO llm_toolcall_approvals ({', '.join(_COLUMNS)}, body) "  # noqa: S608
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*values, json.dumps(body)),
+            )
+            return approval
+
+        return await self._run(approval.binding, work)
+
+    async def find_approval(self, binding: str) -> Approval | None:
+        return await self._run(binding, lambda db, now: _live(db, now, binding))
+
+    async def get_approval(self, approval_id: str) -> Approval | None:
+        sql = "SELECT * FROM llm_toolcall_approvals WHERE id=?"
+        row = await self._run(approval_id, lambda db, now: _first(db.rows(sql, (approval_id,))))
+        return _approval(row) if row else None
+
+    async def pending_approvals(self, tenant: str) -> list[Approval]:
+        sql = (
+            "SELECT * FROM llm_toolcall_approvals "
+            "WHERE tenant=? AND status='pending' AND expires_at>? ORDER BY created_at, id"
+        )
+        rows = await self._run(tenant, lambda db, now: db.rows(sql, (tenant, now)))
+        return [_approval(r) for r in rows]
+
+    async def decide_approval(
+        self, approval_id: str, approved: bool, approver: str, note: str
+    ) -> bool:
+        status = "approved" if approved else "denied"
+        sql = (
+            "UPDATE llm_toolcall_approvals SET status=?, approver=?, note=? "
+            "WHERE id=? AND status='pending' AND expires_at>?"
+        )
+        args = (status, approver, note, approval_id)
+        return await self._run(approval_id, lambda db, now: db.change(sql, (*args, now)) == 1)
+
+    async def consume_approval(self, approval_id: str, binding: str) -> bool:
+        sql = (
+            "UPDATE llm_toolcall_approvals SET status='consumed' "
+            "WHERE id=? AND binding=? AND status='approved' AND expires_at>?"
+        )
+        args = (approval_id, binding)
+        return await self._run(approval_id, lambda db, now: db.change(sql, (*args, now)) == 1)
+
+    async def reserve(
+        self, key: str, amount: Decimal, limit: Decimal, window_s: float
+    ) -> str | None:
+        def work(db: Database, now: float) -> str | None:
+            db.change("DELETE FROM llm_toolcall_usage WHERE key=? AND expires_at<=?", (key, now))
+            rows = db.rows("SELECT amount FROM llm_toolcall_usage WHERE key=?", (key,))
+            if sum((Decimal(r["amount"]) for r in rows), amount) > limit:
+                return None
+            reservation = new_id("use")
+            db.change(
+                "INSERT INTO llm_toolcall_usage (id, key, amount, expires_at) VALUES (?, ?, ?, ?)",
+                (reservation, key, format(amount, "f"), now + window_s),
+            )
+            return reservation
+
+        return await self._run(key, work)
+
+    async def unreserve(self, reservation: str) -> None:
+        sql = "DELETE FROM llm_toolcall_usage WHERE id=?"
+        await self._run(reservation, lambda db, now: db.change(sql, (reservation,)))
+
+
+_COLUMNS = (
+    "id",
+    "binding",
+    "tenant",
+    "status",
+    "created_at",
+    "expires_at",
+    "approver",
+    "note",
+)
+
+
+def _first(rows: list[Any]) -> Any:
+    return rows[0] if rows else None
+
+
+def _live(db: Database, now: float, binding: str) -> Approval | None:
+    row = _first(
+        db.rows(
+            "SELECT * FROM llm_toolcall_approvals "
+            "WHERE binding=? AND status!='consumed' AND expires_at>?",
+            (binding, now),
+        )
+    )
+    return _approval(row) if row else None
+
+
+def _approval(row: Any) -> Approval:
+    return Approval(**json.loads(row["body"]), **{name: row[name] for name in _COLUMNS})
+
+
+class SqliteStore(SqlStore):
+    """SQLite-backed store for one host. The default ``":memory:"`` ends with the process."""
 
     def __init__(self, path: str = ":memory:", *, clock: Clock = default_clock) -> None:
         if path != ":memory:":
@@ -112,18 +291,19 @@ class SqliteStore:
         self._db.row_factory = sqlite3.Row
         if path != ":memory:":
             self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.executescript(_SCHEMA)
+        self._db.executescript(SCHEMA)
 
-    @contextmanager
-    def _tx(self) -> Iterator[sqlite3.Connection]:
+    async def _run(self, lock: str, work: Callable[[Database, float], T]) -> T:
+        # SQLite has one writer, so the immediate transaction already covers every ``lock``.
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
-                yield self._db
+                result = work(_Sqlite(self._db), self._clock())
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
             self._db.execute("COMMIT")
+            return result
 
     def close(self) -> None:
         self._db.close()
@@ -132,146 +312,13 @@ class SqliteStore:
         if db := getattr(self, "_db", None):  # absent if opening the file failed
             db.close()
 
-    async def claim(self, key: str, lease_s: float) -> Claim:
-        now, token = self._clock(), new_id("lease")
-        with self._tx() as db:
-            row = db.execute("SELECT * FROM writes WHERE key=?", (key,)).fetchone()
-            if row and row["state"] == "succeeded":
-                return Claim("succeeded", result=json.loads(row["result"]))
-            if row and row["state"] == "in_progress" and row["lease_until"] > now:
-                return Claim("in_progress")
-            db.execute(
-                "INSERT OR REPLACE INTO writes VALUES (?, 'in_progress', ?, ?, NULL)",
-                (key, token, now + lease_s),
-            )
-            return Claim("unknown" if row else "acquired", token)
 
-    async def complete(self, key: str, token: str, result: Any) -> None:
-        self._settle(key, token, "succeeded", json.dumps(result))
+@dataclass(frozen=True)
+class _Sqlite:
+    db: sqlite3.Connection
 
-    async def mark_unknown(self, key: str, token: str) -> None:
-        self._settle(key, token, "unknown", None)
+    def rows(self, sql: str, args: Sequence[Any]) -> list[Any]:
+        return self.db.execute(sql, args).fetchall()
 
-    def _settle(self, key: str, token: str, state: str, result: str | None) -> None:
-        with self._tx() as db:
-            db.execute(
-                "UPDATE writes SET state=?, result=? WHERE key=? AND token=? "
-                "AND state='in_progress'",
-                (state, result, key, token),
-            )
-
-    async def release(self, key: str, token: str) -> None:
-        with self._tx() as db:
-            db.execute(
-                "DELETE FROM writes WHERE key=? AND token=? AND state='in_progress'", (key, token)
-            )
-
-    async def resolve(self, key: str, applied: bool, result: Any) -> bool:
-        now = self._clock()
-        with self._tx() as db:
-            row = db.execute("SELECT * FROM writes WHERE key=?", (key,)).fetchone()
-            stuck = row and (
-                row["state"] == "unknown"
-                or (row["state"] == "in_progress" and row["lease_until"] <= now)
-            )
-            if stuck and applied:
-                db.execute(
-                    "UPDATE writes SET state='succeeded', result=? WHERE key=?",
-                    (json.dumps(result), key),
-                )
-            elif stuck:
-                db.execute("DELETE FROM writes WHERE key=?", (key,))
-            return bool(stuck)
-
-    async def request_approval(self, approval: Approval) -> Approval:
-        with self._tx() as db:
-            if live := self._live(db, approval.binding):
-                return live
-            body = {k: v for k, v in approval.__dict__.items() if k not in _COLUMNS}
-            db.execute(
-                "INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?)",
-                (
-                    approval.id,
-                    approval.binding,
-                    approval.tenant,
-                    approval.status,
-                    approval.expires_at,
-                    approval.approver,
-                    approval.note,
-                    json.dumps(body),
-                ),
-            )
-            return approval
-
-    def _live(self, db: sqlite3.Connection, binding: str) -> Approval | None:
-        row = db.execute(
-            "SELECT * FROM approvals WHERE binding=? AND status!='consumed' AND expires_at>?",
-            (binding, self._clock()),
-        ).fetchone()
-        return _approval(row) if row else None
-
-    async def find_approval(self, binding: str) -> Approval | None:
-        with self._tx() as db:
-            return self._live(db, binding)
-
-    async def get_approval(self, approval_id: str) -> Approval | None:
-        with self._tx() as db:
-            row = db.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
-        return _approval(row) if row else None
-
-    async def pending_approvals(self, tenant: str) -> list[Approval]:
-        with self._tx() as db:
-            rows = db.execute(
-                "SELECT * FROM approvals WHERE tenant=? AND status='pending' AND expires_at>? "
-                "ORDER BY rowid",
-                (tenant, self._clock()),
-            ).fetchall()
-        return [_approval(r) for r in rows]
-
-    async def decide_approval(
-        self, approval_id: str, approved: bool, approver: str, note: str
-    ) -> bool:
-        with self._tx() as db:
-            cur = db.execute(
-                "UPDATE approvals SET status=?, approver=?, note=? "
-                "WHERE id=? AND status='pending' AND expires_at>?",
-                ("approved" if approved else "denied", approver, note, approval_id, self._clock()),
-            )
-            return cur.rowcount == 1
-
-    async def consume_approval(self, approval_id: str, binding: str) -> bool:
-        with self._tx() as db:
-            cur = db.execute(
-                "UPDATE approvals SET status='consumed' "
-                "WHERE id=? AND binding=? AND status='approved' AND expires_at>?",
-                (approval_id, binding, self._clock()),
-            )
-            return cur.rowcount == 1
-
-    async def reserve(
-        self, key: str, amount: Decimal, limit: Decimal, window_s: float
-    ) -> str | None:
-        now = self._clock()
-        with self._tx() as db:
-            db.execute("DELETE FROM usage WHERE expires_at<=?", (now,))
-            rows = db.execute("SELECT amount FROM usage WHERE key=?", (key,)).fetchall()
-            if sum((Decimal(r["amount"]) for r in rows), amount) > limit:
-                return None
-            reservation = new_id("use")
-            db.execute(
-                "INSERT INTO usage VALUES (?,?,?,?)",
-                (reservation, key, str(amount), now + window_s),
-            )
-            return reservation
-
-    async def unreserve(self, reservation: str) -> None:
-        with self._tx() as db:
-            db.execute("DELETE FROM usage WHERE id=?", (reservation,))
-
-
-_COLUMNS = frozenset({"id", "binding", "tenant", "status", "expires_at", "approver", "note"})
-
-
-def _approval(row: sqlite3.Row) -> Approval:
-    columns = {name: row[name] for name in _COLUMNS}
-    return Approval(**json.loads(row["body"]), **columns)
+    def change(self, sql: str, args: Sequence[Any]) -> int:
+        return self.db.execute(sql, args).rowcount
