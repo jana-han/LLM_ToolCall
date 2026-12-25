@@ -70,7 +70,7 @@ same way. For anything else use `tool.definition()` and `session.call(name, args
 | `llm-toolcall/postgres` | `PostgresStore`, for several hosts | `pg` |
 | `llm-toolcall/schema` | `defineRawTool`, for a raw JSON Schema | `ajv` |
 | `llm-toolcall/mcp` | `importMcpTools`, `createMcpServer`, `serveStdio` | `ajv`, `@modelcontextprotocol/server`, and `/client` to import |
-| `llm-toolcall/testing` | `faultPlan`, `evaluate` | |
+| `llm-toolcall/testing` | `faultPlan`, `evaluate`, `evaluateSelection` | |
 
 ## Tell the gateway what happened
 
@@ -112,6 +112,6 @@ The [guide](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/guide.md) ex
 with Python examples, and the
 [security model](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/security.md) says what is
 left to you. The [examples](https://github.com/jana-han/LLM_ToolCall/tree/main/typescript/examples)
-include an offline quick start, an agent loop and an MCP server.
+include an offline quick start, an agent loop, a tool selection test and an MCP server.
 
 Apache 2.0

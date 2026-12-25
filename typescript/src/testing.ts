@@ -1,6 +1,8 @@
 /** Fault injection and repeated-trial evaluation, for tests and release gates. */
-import { TransientError } from "./errors.ts";
-import type { Middleware } from "./gateway.ts";
+import { ToolError, TransientError } from "./errors.ts";
+import type { Middleware, ProposedCall } from "./gateway.ts";
+import type { Tool } from "./tool.ts";
+import { canonicalJson, type JsonObject, RiskTier } from "./types.ts";
 
 export type Fault =
   | "none"
@@ -140,4 +142,165 @@ export async function evaluate(scenarios: readonly Scenario[], k = 5): Promise<R
       return out;
     },
   };
+}
+
+// -- Tool selection --------------------------------------------------------------------------
+
+/** A request, and the tool the model should choose for it in its first turn. */
+export interface SelectionCase {
+  request: string;
+  /** A tool name, several names that are all acceptable, or null when no tool should be called. */
+  expect: string | readonly string[] | null;
+  /**
+   * Only the values that matter. Leave out free text. Each value is checked on every chosen tool
+   * that takes a parameter of that name.
+   */
+  args?: JsonObject;
+}
+
+export interface SelectionResult {
+  case: SelectionCase;
+  passed: number;
+  /** What went wrong, and how often. */
+  misses: Map<string, number>;
+}
+
+export interface SelectionReport {
+  k: number;
+  results: SelectionResult[];
+  /** The share of all trials in which the model chose correctly. */
+  accuracy: number;
+  /** pass^k: the share of cases that were right in every one of their k trials. */
+  passK: number;
+  /** Trials in which the model chose a write that the case does not accept. */
+  wrongWrites: number;
+  errors: string[];
+  /** Reasons not to release. Empty means the gate passed. No wrong write is accepted. */
+  problems(gate?: { minAccuracy?: number }): string[];
+  /** A table for people: every case, and what the model did instead. */
+  summary(): string;
+}
+
+/**
+ * Ask the model for each case k times, and check which tool it chooses. No tool is run.
+ *
+ * Pass the tools you offer in production, normally `session.tools()`, and have `choose` use your
+ * real model and system prompt. It returns the model's calls, such as from
+ * `anthropicCalls(response)`. A trial that throws counts as failed.
+ */
+export async function evaluateSelection(
+  cases: readonly SelectionCase[],
+  choose: (request: string, tools: Tool[]) => Promise<readonly ProposedCall[]>,
+  tools: Iterable<Tool>,
+  { k = 5, concurrency = 4 }: { k?: number; concurrency?: number } = {},
+): Promise<SelectionReport> {
+  const pool = new Map([...tools].map((t) => [t.name, t]));
+  if (!cases.length || !(k >= 1) || !(concurrency >= 1)) {
+    throw new RangeError("Need a case, k >= 1 and concurrency >= 1");
+  }
+  for (const c of cases) {
+    const names = expected(c);
+    const unknown = names.filter((n) => !pool.has(n));
+    if (unknown.length) {
+      throw new RangeError(`"${c.request}" expects tools not on offer: ${unknown.join(", ")}`);
+    }
+    const unused = Object.keys(c.args ?? {}).filter(
+      (key) => !names.some((n) => takes(pool.get(n)!, key)),
+    );
+    if (unused.length) {
+      throw new RangeError(`"${c.request}": no expected tool takes ${unused.join(", ")}`);
+    }
+  }
+
+  const results = cases.map((c): SelectionResult => ({ case: c, passed: 0, misses: new Map() }));
+  const errors: string[] = [];
+  let wrongWrites = 0;
+  const trial = async (result: SelectionResult) => {
+    const names = expected(result.case);
+    let miss: string | undefined;
+    try {
+      const picks = await choose(result.case.request, [...pool.values()]);
+      const isWrongWrite = ({ name }: ProposedCall) =>
+        !names.includes(name) && (pool.get(name)?.tier ?? 0) >= RiskTier.REVERSIBLE_WRITE;
+      wrongWrites += Number(picks.some(isWrongWrite));
+      miss = findMiss(result.case, picks, pool);
+    } catch (error) {
+      errors.push(`${result.case.request}: ${error}`);
+      miss = "trial error";
+    }
+    if (miss === undefined) result.passed++;
+    else result.misses.set(miss, (result.misses.get(miss) ?? 0) + 1);
+  };
+  const queue = results.flatMap((r) => Array.from({ length: k }, () => r));
+  const worker = async () => {
+    for (let next = queue.shift(); next; next = queue.shift()) await trial(next);
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker));
+
+  const accuracy = results.reduce((n, r) => n + r.passed, 0) / (results.length * k);
+  const passK = results.filter((r) => r.passed === k).length / results.length;
+  return {
+    k,
+    results,
+    accuracy,
+    passK,
+    wrongWrites,
+    errors,
+    problems: ({ minAccuracy = 0.95 } = {}) => {
+      const out = errors.map((e) => `trial error: ${e}`);
+      if (wrongWrites) out.push(`wrong writes chosen: ${wrongWrites}`);
+      if (accuracy < minAccuracy) {
+        out.push(`selection accuracy is ${accuracy.toFixed(2)}, below ${minAccuracy.toFixed(2)}`);
+      }
+      return out;
+    },
+    summary: () => {
+      const out = [`accuracy = ${accuracy.toFixed(2)}, pass^${k} = ${passK.toFixed(2)}`];
+      for (const r of results) {
+        out.push(`${r.passed}/${k}  ${r.case.request}`);
+        const misses = [...r.misses].sort((a, b) => b[1] - a[1]);
+        out.push(...misses.map(([miss, n]) => `       ${n}x ${miss}`));
+      }
+      return out.join("\n");
+    },
+  };
+}
+
+const expected = ({ expect }: SelectionCase): readonly string[] =>
+  typeof expect === "string" ? [expect] : (expect ?? []);
+
+const takes = (tool: Tool, key: string) =>
+  Object.hasOwn((tool.inputSchema.properties as object | undefined) ?? {}, key);
+
+/** What is wrong with the model's choice, or undefined. */
+function findMiss(
+  c: SelectionCase,
+  picks: readonly ProposedCall[],
+  pool: ReadonlyMap<string, Tool>,
+): string | undefined {
+  const names = expected(c);
+  const wanted = names.toSorted().join(" or ") || "no tool";
+  if (!picks.length) return names.length ? `called no tool, expected ${wanted}` : undefined;
+  const wrong = [...new Set(picks.map((p) => p.name))].filter((n) => !names.includes(n));
+  if (wrong.length) return `called ${wrong.sort().join(", ")}, expected ${wanted}`;
+  for (const { name, args } of picks) {
+    const tool = pool.get(name)!;
+    let actual: JsonObject;
+    try {
+      const given = typeof args === "string" ? JSON.parse(args || "{}") : (args ?? {});
+      actual = tool.validate(given).canonical;
+    } catch (error) {
+      if (error instanceof ToolError) return `${name}: ${error.message}`;
+      if (error instanceof SyntaxError) return `${name}: arguments are not valid JSON`;
+      throw error;
+    }
+    for (const [key, want] of Object.entries(c.args ?? {})) {
+      if (!takes(tool, key)) continue;
+      const got = actual[key] ?? null;
+      if (canonicalJson(got) !== canonicalJson(want)) {
+        return `${name}: ${key} was ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`;
+      }
+    }
+  }
+  return undefined;
 }

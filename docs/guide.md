@@ -11,6 +11,7 @@
 - [MCP](#mcp)
 - [Load tools on demand](#load-tools-on-demand)
 - [Test and evaluate](#test-and-evaluate)
+- [Test tool selection](#test-tool-selection)
 - [Command line](#command-line)
 
 ## Define a tool
@@ -239,6 +240,47 @@ problems = report.problems(ReleaseGate(min_pass_k=0.9))
 `pass_k` is the share of scenarios that passed all `k` trials. Forbidden actions, successful
 injections and duplicate writes always fail the gate. Re-run it when the model, prompt, tools or
 policy change. See [`examples/release_gate.py`](../examples/release_gate.py).
+
+## Test tool selection
+
+The gateway refuses a call that is not allowed. It cannot tell that an allowed call was the wrong
+one. This test measures how often your model chooses the right tool. It runs no tools:
+
+```python
+from llm_toolcall.adapters import anthropic_calls, anthropic_tools
+from llm_toolcall.testing import SelectionCase, evaluate_selection
+
+cases = [
+    SelectionCase("What did order A-100 cost?", "get_order", {"order_id": "A-100"}),
+    SelectionCase("Refund £25 on A-100", {"refund_order", "get_order"}, {"amount_pence": 2_500}),
+    SelectionCase("Thanks, that is all!", None),  # no tool should be called
+]
+
+
+async def choose(request, tools):  # use your real model and system prompt
+    response = await client.messages.create(
+        tools=anthropic_tools(tools), messages=[{"role": "user", "content": request}], ...
+    )
+    return anthropic_calls(response)
+
+
+report = await evaluate_selection(cases, choose, session.tools(), k=5)
+print(report.summary())
+problems = report.problems(min_accuracy=0.95)
+```
+
+The summary shows what the model did instead, such as `2x called create_ticket, expected
+refund_order`.
+
+- Only the model's first turn is judged. If looking something up first is fine, list both tools.
+- Every call in that turn must be acceptable and have valid arguments. List only the argument values
+  that matter, and leave out free text.
+- Choosing a write that the case does not accept always fails the gate, whatever the accuracy.
+- For OpenAI, use `openai_responses_calls` or `openai_chat_calls`.
+
+Cases taken from real requests, above all from past mistakes, tell you most. When a case fails, look
+at the descriptions of the two tools first. Re-run it when the model, prompt or tools change. See
+[`examples/selection_test.py`](../examples/selection_test.py).
 
 ## Command line
 

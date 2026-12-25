@@ -36,6 +36,10 @@ class ToolTurn:
         return [r for r in self.results if r.status is Status.APPROVAL_REQUIRED]
 
 
+Call = tuple[str, Any, str]
+"""A proposed call, not run yet: tool name, arguments and call ID."""
+
+
 def _get(obj: Any, name: str, default: Any = None) -> Any:
     return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
 
@@ -61,16 +65,19 @@ def anthropic_tools(
     return out
 
 
+def anthropic_calls(message: Any) -> list[Call]:
+    """The ``tool_use`` blocks of a Messages API response, without running them."""
+    blocks = [b for b in _get(message, "content") or [] if _get(b, "type") == "tool_use"]
+    if blocks and (reason := _get(message, "stop_reason")) != "tool_use":
+        raise IncompleteResponse(f"stop_reason is {reason!r}")
+    return [(_get(b, "name"), _get(b, "input"), _get(b, "id")) for b in blocks]
+
+
 async def run_anthropic(session: Session, message: Any) -> ToolTurn:
     """Run the ``tool_use`` blocks of a Messages API response."""
-    blocks = [b for b in _get(message, "content") or [] if _get(b, "type") == "tool_use"]
-    if not blocks:
+    if not (calls := anthropic_calls(message)):
         return ToolTurn()
-    if (reason := _get(message, "stop_reason")) != "tool_use":
-        raise IncompleteResponse(f"stop_reason is {reason!r}")
-    results = await session.call_many(
-        (_get(b, "name"), _get(b, "input"), _get(b, "id")) for b in blocks
-    )
+    results = await session.call_many(calls)
     content = [
         {
             "type": "tool_result",
@@ -102,23 +109,28 @@ def openai_chat_tools(tools: Iterable[Tool]) -> list[dict[str, Any]]:
     ]
 
 
-async def run_openai_chat(session: Session, completion: Any) -> ToolTurn:
-    """Run the tool calls in the first choice of a chat completion."""
+def openai_chat_calls(completion: Any) -> list[Call]:
+    """The tool calls in the first choice of a chat completion, without running them."""
     choice = (_get(completion, "choices") or [None])[0]
     calls = _get(_get(choice, "message"), "tool_calls") or []
-    if not calls:
-        return ToolTurn()
     # Some compatible servers report "stop" alongside complete tool calls.
-    if (reason := _get(choice, "finish_reason")) not in ("tool_calls", "stop"):
+    if calls and (reason := _get(choice, "finish_reason")) not in ("tool_calls", "stop"):
         raise IncompleteResponse(f"finish_reason is {reason!r}")
-    results = await session.call_many(
+    return [
         (
             _get(_get(c, "function"), "name", ""),
             _get(_get(c, "function"), "arguments"),
             _get(c, "id"),
         )
         for c in calls
-    )
+    ]
+
+
+async def run_openai_chat(session: Session, completion: Any) -> ToolTurn:
+    """Run the tool calls in the first choice of a chat completion."""
+    if not (calls := openai_chat_calls(completion)):
+        return ToolTurn()
+    results = await session.call_many(calls)
     return ToolTurn(
         results,
         [
@@ -148,16 +160,19 @@ def openai_responses_tools(tools: Iterable[Tool]) -> list[dict[str, Any]]:
     ]
 
 
+def openai_responses_calls(response: Any) -> list[Call]:
+    """The ``function_call`` items of a Responses API response, without running them."""
+    calls = [i for i in _get(response, "output") or [] if _get(i, "type") == "function_call"]
+    if calls and (status := _get(response, "status")) != "completed":
+        raise IncompleteResponse(f"status is {status!r}")
+    return [(_get(c, "name"), _get(c, "arguments"), _get(c, "call_id")) for c in calls]
+
+
 async def run_openai_responses(session: Session, response: Any) -> ToolTurn:
     """Run the ``function_call`` items of a Responses API response."""
-    calls = [i for i in _get(response, "output") or [] if _get(i, "type") == "function_call"]
-    if not calls:
+    if not (calls := openai_responses_calls(response)):
         return ToolTurn()
-    if (status := _get(response, "status")) != "completed":
-        raise IncompleteResponse(f"status is {status!r}")
-    results = await session.call_many(
-        (_get(c, "name"), _get(c, "arguments"), _get(c, "call_id")) for c in calls
-    )
+    results = await session.call_many(calls)
     return ToolTurn(
         results,
         [

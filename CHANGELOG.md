@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Python and TypeScript: `evaluate_selection` / `evaluateSelection` measures how often your model
+  chooses the right tool, without running any.
+- Python and TypeScript: `anthropic_calls` / `anthropicCalls`, and the same for both OpenAI APIs, read
+  the calls from a response without running them.
+
 ## Python 0.2.0
 
 - `PostgresStore` shares state between several hosts. Install the `postgres` extra.

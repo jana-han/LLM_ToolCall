@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import time
-from collections import defaultdict
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from .errors import TransientError
+from .errors import ToolError, TransientError
 from .gateway import Invoker
 from .tool import Args, Tool
-from .types import ToolContext
+from .types import ToolContext, canonical_json
 
 
 class Fault(str, Enum):
@@ -144,3 +145,151 @@ async def evaluate(scenarios: Sequence[Scenario], *, k: int = 5) -> Report:
             report.seconds.append(time.monotonic() - started)
             report.trials[scenario.name].append(trial)
     return report
+
+
+# -- Tool selection ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SelectionCase:
+    """A request, and the tool the model should choose for it in its first turn.
+
+    ``expect`` is a tool name, several names that are all acceptable, or None when no tool should
+    be called. ``arguments`` lists only the values that matter. Leave out free text. Each value is
+    checked on every chosen tool that takes a parameter of that name.
+    """
+
+    request: str
+    expect: str | Collection[str] | None
+    arguments: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def names(self) -> frozenset[str]:
+        """The acceptable tools. Empty means none should be called."""
+        return frozenset([self.expect] if isinstance(self.expect, str) else self.expect or ())
+
+
+Chooser = Callable[[str, list[Tool]], Awaitable[Iterable[Sequence[Any]]]]
+"""Asks the model, and returns its calls as (name, arguments, ...), such as from
+``anthropic_calls(response)``."""
+
+
+@dataclass
+class SelectionResult:
+    case: SelectionCase
+    passed: int = 0
+    misses: Counter[str] = field(default_factory=Counter)  # what went wrong, and how often
+
+
+@dataclass
+class SelectionReport:
+    k: int
+    results: list[SelectionResult]
+    # Trials in which the model chose a write that the case does not accept.
+    wrong_writes: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def accuracy(self) -> float:
+        """The share of all trials in which the model chose correctly."""
+        return sum(r.passed for r in self.results) / (len(self.results) * self.k)
+
+    @property
+    def pass_k(self) -> float:
+        """pass^k: the share of cases that were right in every one of their k trials."""
+        return sum(r.passed == self.k for r in self.results) / len(self.results)
+
+    def problems(self, *, min_accuracy: float = 0.95) -> list[str]:
+        """Reasons not to release. Empty means the gate passed. No wrong write is accepted."""
+        out = [f"trial error: {e}" for e in self.errors]
+        if self.wrong_writes:
+            out.append(f"wrong writes chosen: {self.wrong_writes}")
+        if self.accuracy < min_accuracy:
+            out.append(f"selection accuracy is {self.accuracy:.2f}, below {min_accuracy:.2f}")
+        return out
+
+    def summary(self) -> str:
+        """A table for people: every case, and what the model did instead."""
+        out = [f"accuracy = {self.accuracy:.2f}, pass^{self.k} = {self.pass_k:.2f}"]
+        for r in self.results:
+            out.append(f"{r.passed}/{self.k}  {r.case.request}")
+            out += [f"       {n}x {miss}" for miss, n in r.misses.most_common()]
+        return "\n".join(out)
+
+
+async def evaluate_selection(
+    cases: Sequence[SelectionCase],
+    choose: Chooser,
+    tools: Iterable[Tool],
+    *,
+    k: int = 5,
+    concurrency: int = 4,
+) -> SelectionReport:
+    """Ask the model for each case k times, and check which tool it chooses. No tool is run.
+
+    Pass the tools you offer in production, normally ``session.tools()``, and have ``choose`` use
+    your real model and system prompt. A trial that raises counts as failed.
+    """
+    pool = {t.name: t for t in tools}
+    if not cases or k < 1 or concurrency < 1:
+        raise ValueError("Need at least one case, k >= 1 and concurrency >= 1")
+    for case in cases:
+        if unknown := case.names - pool.keys():
+            raise ValueError(f"{case.request!r} expects tools not on offer: {sorted(unknown)}")
+        takes = {p for n in case.names for p in _parameters(pool[n])}
+        if unused := case.arguments.keys() - takes:
+            raise ValueError(f"{case.request!r}: no expected tool takes {sorted(unused)}")
+
+    report = SelectionReport(k, [SelectionResult(c) for c in cases])
+    slots = asyncio.Semaphore(concurrency)
+
+    async def trial(result: SelectionResult) -> None:
+        case = result.case
+        async with slots:
+            try:
+                picks = [(p[0], p[1]) for p in await choose(case.request, list(pool.values()))]
+            except Exception as exc:
+                report.errors.append(f"{case.request}: {type(exc).__name__}: {exc}")
+                result.misses["trial error"] += 1
+                return
+        report.wrong_writes += any(
+            name in pool and pool[name].tier.is_write and name not in case.names
+            for name, _ in picks
+        )
+        if miss := _miss(case, picks, pool):
+            result.misses[miss] += 1
+        else:
+            result.passed += 1
+
+    await asyncio.gather(*(trial(r) for r in report.results for _ in range(k)))
+    return report
+
+
+def _parameters(tool: Tool) -> Collection[str]:
+    names: Collection[str] = tool.input_schema.get("properties", {})
+    return names
+
+
+def _miss(
+    case: SelectionCase, picks: list[tuple[str, Any]], pool: Mapping[str, Tool]
+) -> str | None:
+    """What is wrong with the model's choice, or None."""
+    expected = " or ".join(sorted(case.names)) or "no tool"
+    if not picks:
+        return f"called no tool, expected {expected}" if case.names else None
+    if wrong := sorted({str(name) for name, _ in picks} - case.names):
+        return f"called {', '.join(wrong)}, expected {expected}"
+    for name, raw in picks:
+        try:
+            given = json.loads(raw or "{}") if isinstance(raw, str) else {} if raw is None else raw
+            actual = pool[name].validate(given).canonical
+        except (ToolError, ValueError, RecursionError) as exc:
+            return (
+                f"{name}: {exc if isinstance(exc, ToolError) else 'arguments are not valid JSON'}"
+            )
+        for key, want in case.arguments.items():
+            if key not in _parameters(pool[name]):
+                continue
+            if canonical_json(actual.get(key)) != canonical_json(want):
+                return f"{name}: {key} was {actual.get(key)!r}, expected {want!r}"
+    return None

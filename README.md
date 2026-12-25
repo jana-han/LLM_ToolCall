@@ -147,6 +147,7 @@ Other languages can use governed tools through MCP.
 | **Limits** | Caps on calls, time, spend, rate and repeated identical calls. |
 | **Supply chain** | Tool fingerprints can be pinned, so a changed MCP description is refused. |
 | **Multi-step work** | `Saga` undoes finished steps on failure, and resumes after a crash or an approval. |
+| **Wrong tool chosen** | A selection test measures how often your model picks the right tool, without running any. |
 | **Evidence** | Hash-chained audit log, OpenTelemetry spans, fault injection and pass^k release gates. |
 
 Every failed control stops the call. If the audit log cannot be written, tools above the lowest
