@@ -6,20 +6,17 @@ use case. Real use decides what moves up.
 
 ## Now: make it easy to adopt
 
-- **Adapters for agent frameworks**, starting with LangChain and the OpenAI Agents SDK. Today the
-  adapters cover the raw Anthropic and OpenAI APIs, so framework users have to connect tools
-  themselves.
-- **An example approval screen.** A small web page that lists waiting calls and approves or rejects
-  them. Today you build this from `pending_approvals`, `approve` and `reject`.
-- **The refund demo with a live model**, repeated enough times to publish pass^k results. The current
-  demo uses a scripted model.
+- **TypeScript drop-in** for the Vercel AI SDK, as `session.functions()` is for Python frameworks.
+- **Approval notifications.** A hook that runs when a call starts waiting, so your code can post to
+  Slack, send an email or call a webhook. Today you have to poll `pending_approvals`.
+- **Live-model results.** Run the tool selection test and the refund demo against real models, often
+  enough to publish pass^k. So far they have only run against scripted ones.
 - **The refund demo in TypeScript.**
 
 ## Next: easier to run in production
 
 - **Remember untrusted content per task.** The flag lives on the `Session` object, so you must pass
   `tainted=True` when you continue a conversation in a new session. The store should hold it.
-- **Approval notifications.** A hook when a call starts waiting, for Slack, email or a webhook.
 - **Clean-up of old records.** Finished writes are kept until you delete them yourself.
 - **Encryption of stored arguments and results**, with a key you supply.
 - **Command line and tool linter for TypeScript.** Only Python has them.
@@ -32,6 +29,7 @@ use case. Real use decides what moves up.
 
 ## Under consideration
 
+- Fallback tools: name another tool to offer when one stays unavailable.
 - Letting an approver change arguments. The approval would have to bind to the new arguments and
   record both versions.
 - Approval by two people for the highest-risk calls.
@@ -39,7 +37,8 @@ use case. Real use decides what moves up.
 
 ## Not planned
 
-- **An agent framework or model loop.** The gateway should work with the one you have.
+- **An agent framework or model loop.** PydanticAI, LangGraph and the provider SDKs do that. The
+  gateway should be easy to add to them.
 - **A prompt-injection classifier.** The gateway limits what a misled model can do. Detection can
   sit in front of it.
 - **A code sandbox.** Use one that can reach your systems only through the gateway.

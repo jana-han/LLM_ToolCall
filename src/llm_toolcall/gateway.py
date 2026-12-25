@@ -21,13 +21,15 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol, TypeVar
 
+from pydantic_core import to_jsonable_python
+
 from .audit import AuditSink, LoggingAudit
 from .errors import ConfigurationError, OutcomeUnknown, ToolError, TransientError
 from .policy import Budget, Control, Decision, Policy, PolicyRequest
 from .registry import Registry, search_tools
 from .screening import Screener
 from .store import Approval, SqliteStore, Store
-from .tool import Applied, Args, NotApplied, Tool, Validated
+from .tool import Applied, Args, NotApplied, RateLimit, SpendLimit, Tool, Validated
 from .tracing import finish_span, tool_span
 from .types import (
     Agent,
@@ -65,6 +67,20 @@ Invoker = Callable[[Tool, Args, ToolContext], Awaitable[Any]]
 Middleware = Callable[[Tool, Args, ToolContext, Invoker], Awaitable[Any]]
 
 
+@dataclass(frozen=True)
+class Action:
+    """A write that was asked for in a session, and what became of it."""
+
+    tool: str
+    arguments: Mapping[str, Any]  # sensitive ones are redacted
+    result: ToolResult
+
+    @property
+    def ok(self) -> bool:
+        """True only if the change was made."""
+        return self.result.ok
+
+
 class _Refusal(Exception):
     """Stops the pipeline with a result for the model."""
 
@@ -80,6 +96,7 @@ class _Trail:
     call_id: str
     tool: Tool | None = None
     arguments: Any = None
+    canonical: Args = field(default_factory=dict)
     decision: Decision | None = None
     approval_id: str | None = None
     approver: str | None = None
@@ -153,14 +170,22 @@ class Gateway:
         task_id: str | None = None,
         budget: Budget | None = None,
         tainted: bool = False,
+        saw_sensitive: bool = False,
     ) -> Session:
         """Start or continue a task.
 
         Reuse a ``task_id`` to resume after a crash: finished writes are replayed, not repeated.
-        Pass ``tainted=True`` when the conversation already holds untrusted content.
+        Pass ``tainted=True`` when the conversation already holds untrusted content, and
+        ``saw_sensitive=True`` when it already holds sensitive data.
         """
         return Session(
-            self, principal, agent, task_id or new_id("task"), budget or Budget(), tainted
+            self,
+            principal,
+            agent,
+            task_id or new_id("task"),
+            budget or Budget(),
+            tainted,
+            saw_sensitive=saw_sensitive,
         )
 
     # -- people ----------------------------------------------------------------------------
@@ -232,8 +257,20 @@ class Session:
     tainted: bool = False
     spent: Decimal = Decimal(0)
     calls: int = 0
+    saw_sensitive: bool = False
+    _invalid: Counter[str] = field(default_factory=Counter, repr=False)
     _seen: Counter[str] = field(default_factory=Counter, repr=False)
     _started: float = field(default_factory=time.monotonic, repr=False)
+    _done: list[tuple[str, Args]] = field(default_factory=list, repr=False)
+    _actions: dict[str, Action] = field(default_factory=dict, repr=False)
+
+    def actions(self) -> list[Action]:
+        """Every write asked for in this session, with its latest outcome.
+
+        Compare it with what the agent tells the user. A call whose arguments were not valid is
+        not listed. The list belongs to this object; the audit log is the lasting record.
+        """
+        return list(self._actions.values())
 
     def tools(self) -> list[Tool]:
         """Tools this user and agent may use. Only offer these to the model."""
@@ -270,6 +307,35 @@ class Session:
         ):
             raise PermissionError("No such approval request in this task")
         return await self._call(request.tool, request.arguments, request.call_id, resumed=True)
+
+    def functions(self, *names: str) -> list[Callable[..., Awaitable[str]]]:
+        """Tools as plain async functions, for an agent framework that takes functions.
+
+        Each has the name, parameters and docstring of your own function, runs through every
+        control, and returns the text for the model. Give names to pick some. Frameworks build
+        their schema from the parameters, so tools made from a raw JSON Schema are not supported.
+        """
+        for name in names:
+            if self.gateway.registry.get(name) is None:
+                raise ConfigurationError(f"No tool {name}")
+        return [self._function(t) for t in self.tools() if not names or t.name in names]
+
+    def _function(self, tool: Tool) -> Callable[..., Awaitable[str]]:
+        signature = tool.signature
+        if signature is None:
+            raise ConfigurationError(f"{tool.name}: has no typed function; use session.call")
+
+        async def run(*args: Any, **kwargs: Any) -> str:
+            given = signature.bind_partial(*args, **kwargs).arguments
+            result = await self.call(tool.name, to_jsonable_python(given))
+            return result.to_model_text()
+
+        run.__name__ = run.__qualname__ = tool.name
+        run.__doc__ = tool.doc
+        run.__annotations__ = {p.name: p.annotation for p in signature.parameters.values()}
+        run.__annotations__["return"] = str
+        run.__signature__ = signature  # type: ignore[attr-defined]
+        return run
 
     async def call_many(
         self, calls: Iterable[tuple[str, Mapping[str, Any] | str | None, str]]
@@ -312,6 +378,8 @@ class Session:
             except _Refusal as refusal:
                 result = self._refused(name, call_id, refusal)
             except asyncio.CancelledError:
+                if trail.attempts:
+                    self._remember(self._refused(name, call_id, self._unknown_refusal()), trail)
                 self._audit_outcome(name, trail, "cancelled", "cancelled", started)
                 finish_span(span, {}, "cancelled")
                 raise
@@ -336,6 +404,9 @@ class Session:
             if ran and trail.tool and trail.tool.untrusted_output:
                 # Error text from an untrusted source can carry instructions too.
                 result.untrusted = self.tainted = True
+            if ran and trail.tool and trail.tool.tier is RiskTier.SENSITIVE_READ:
+                self.saw_sensitive = True
+            self._remember(result, trail)
             self._audit_outcome(name, trail, result.status.value, result.code, started, result)
             finish_span(
                 span,
@@ -351,6 +422,22 @@ class Session:
                 "" if result.ok or result.status is Status.DRY_RUN else result.code,
             )
         return result
+
+    def _remember(self, result: ToolResult, trail: _Trail) -> None:
+        tool, key = trail.tool, trail.key
+        if tool is None or key is None:
+            return
+        if result.ok:
+            self._done.append((tool.name, trail.canonical))
+        if not tool.tier.is_write:
+            return
+        before = self._actions.get(key)
+        # A later refusal of the same call does not undo what an earlier attempt did.
+        settled = before and (
+            before.ok or (before.result.status is Status.UNKNOWN and not trail.attempts)
+        )
+        if result.ok or not settled:
+            self._actions[key] = Action(tool.name, trail.arguments, result)
 
     @staticmethod
     def _refused(name: str, call_id: str, stop: _Refusal) -> ToolResult:
@@ -368,6 +455,8 @@ class Session:
         # 2. Validate
         args = self._validate(tool, raw)
         trail.arguments = self._redacted(tool, args.canonical)
+        trail.canonical = args.canonical
+        key = trail.key = self._idempotency_key(tool, args, trail.call_id)
         self._stop_loops(tool, args, resumed)
 
         # 3. Authorise
@@ -379,15 +468,28 @@ class Session:
                 fix="Do not retry. Tell the user they lack access.",
             )
         cost = self._cost(tool, args)
-        trail.decision = decision = gw.policy.decide(
-            PolicyRequest(tool, args.canonical, self.principal, self.agent, self.tainted, cost)
+        decision = gw.policy.decide(
+            PolicyRequest(
+                tool,
+                args.canonical,
+                self.principal,
+                self.agent,
+                self.tainted,
+                cost,
+                self.saw_sensitive,
+            )
         )
-        key = trail.key = self._idempotency_key(tool, args, trail.call_id)
+        if resumed and decision.control < Control.APPROVE:
+            # What called for approval may be unknown to this session, but a person was asked.
+            decision = Decision(Control.APPROVE, "approval was requested for this call")
+        trail.decision = decision
         ctx = ToolContext(
             self.principal, self.agent, self.task_id, trail.call_id, key, egress=tool.egress
         )
         if decision.control is Control.DENY:
             raise _Refusal(Status.DENIED, "policy_denied", f"Blocked by policy: {decision.reason}.")
+        if not resumed:  # checked before the approval was asked for
+            self._require_steps(tool, args)
         if decision.control is Control.DRY_RUN:
             preview = await self._preview(tool, args, ctx)
             return ToolResult(
@@ -474,6 +576,13 @@ class Session:
             raise
         if tool.tier.is_write:
             return await self._finish_write(tool, trail, lease, data)
+        if self._unexpected(tool, data):
+            raise _Refusal(
+                Status.ERROR,
+                "unexpected_output",
+                "The tool answered in an unexpected format, so its answer is withheld.",
+                fix="Do not guess the answer. Tell the user that this tool is not working.",
+            )
         return self._success(tool, trail, self._screen(tool, data))
 
     async def _execute(
@@ -627,7 +736,9 @@ class Session:
                     raw = json.loads(raw or "{}")
                 except (ValueError, RecursionError):
                     raise ToolError(
-                        "Arguments are not valid JSON.", code="invalid_arguments"
+                        "Arguments are not valid JSON.",
+                        fix="Send them again as one complete JSON object.",
+                        code="invalid_arguments",
                     ) from None
             raw = {} if raw is None else raw
             if not isinstance(raw, Mapping):
@@ -635,9 +746,23 @@ class Session:
             args = tool.validate(dict(raw))
             for check in tool.checks:
                 if problem := check(dict(args.values)):
-                    raise ToolError(problem, code="invalid_arguments")
+                    raise ToolError(
+                        problem,
+                        fix="Correct the arguments and call again.",
+                        code="invalid_arguments",
+                    )
+            self._invalid[tool.name] = 0
             return args
         except ToolError as exc:
+            self._invalid[tool.name] += 1
+            cap = self.budget.max_invalid_calls
+            if cap is not None and self._invalid[tool.name] > cap:
+                raise _Refusal(
+                    Status.DENIED,
+                    "repeated_invalid",
+                    exc.message,
+                    fix="Stop calling this tool. Tell the user what information is missing.",
+                ) from None
             raise _Refusal(Status.ERROR, exc.code, exc.message, fix=exc.fix) from None
 
     def _stop_loops(self, tool: Tool, args: Validated, resumed: bool) -> None:
@@ -652,6 +777,22 @@ class Session:
                 "repeated_call",
                 f"The same call was already made {cap} times in this task.",
                 fix="Use the earlier result or try a different approach.",
+            )
+
+    def _require_steps(self, tool: Tool, args: Validated) -> None:
+        for step in tool.steps:
+            same = {name: args.canonical.get(name) for name in step.same}
+            if any(
+                name == step.tool and all(k in earlier and earlier[k] == v for k, v in same.items())
+                for name, earlier in self._done
+            ):
+                continue
+            detail = f" with the same {', '.join(sorted(same))}" if same else ""
+            raise _Refusal(
+                Status.ERROR,
+                "step_required",
+                f"{step.tool} must succeed first{detail}. Nothing was changed.",
+                fix=f"Call {step.tool}{detail}, check its result, then call this again.",
             )
 
     def _missing_scopes(self, tool: Tool) -> frozenset[str]:
@@ -678,10 +819,12 @@ class Session:
     async def _reserve(self, tool: Tool, cost: Decimal | None) -> list[tuple[str, str]]:
         store = self.gateway.store
         held: list[tuple[str, str]] = []
-        who = [self.principal.tenant, self.principal.id, tool.name]
 
-        async def take(kind: str, amount: Decimal, limit: Decimal, window: float) -> None:
-            got = await store.reserve(canonical_json([kind, *who]), amount, limit, window)
+        async def take(
+            kind: str, amount: Decimal, most: Any, limit: RateLimit | SpendLimit, alone: bool
+        ) -> None:
+            key = self._limit_key(kind, tool, limit, alone)
+            got = await store.reserve(key, amount, Decimal(str(most)), limit.per_seconds)
             if got is None:
                 for _, reservation in held:
                     await store.unreserve(reservation)
@@ -699,14 +842,31 @@ class Session:
         # Taken before the first await below, so parallel calls cannot both fit.
         self.spent += cost or 0
         try:
-            if rate := tool.rate_limit:
-                await take("rate", Decimal(1), Decimal(rate.calls), rate.per_seconds)
-            if (spend := tool.spend_limit) and cost:
-                await take("spend", cost, Decimal(str(spend.amount)), spend.per_seconds)
+            rates, spends = tool.rate_limits, tool.spend_limits if cost else ()
+            for rate in rates:
+                await take("rate", Decimal(1), rate.calls, rate, len(rates) == 1)
+            for spend in spends:
+                await take("spend", cost or Decimal(0), spend.amount, spend, len(spends) == 1)
         except BaseException:
             self.spent -= cost or 0
             raise
         return held
+
+    def _limit_key(self, kind: str, tool: Tool, limit: RateLimit | SpendLimit, alone: bool) -> str:
+        """Names the count that a limit draws on. The TypeScript package builds the same keys."""
+        tenant, user = self.principal.tenant, self.principal.id
+        if alone and limit.per == "user" and limit.group is None:
+            # The key that 0.2.0 used, so an upgrade does not reset what was already used.
+            return canonical_json([kind, tenant, user, tool.name])
+        who = {
+            "user": [tenant, user],
+            "agent": [tenant, self.agent.id],
+            "tenant": [tenant],
+            "everyone": [],
+        }[limit.per]
+        what = ["tool", tool.name] if limit.group is None else ["group", limit.group]
+        window_ms = round(limit.per_seconds * 1000)
+        return canonical_json([kind, limit.per, what, window_ms, who])
 
     async def _token(self, tool: Tool) -> Token:
         gw = self.gateway
@@ -790,12 +950,24 @@ class Session:
         self, tool: Tool, trail: _Trail, lease: _Lease, data: Any
     ) -> ToolResult:
         screened = self._screen(tool, data)
+        if self._unexpected(tool, data):
+            # The change was made, so this must not look like a failure.
+            screened["warnings"].append(
+                "The change was made, but this result is not in the expected format. "
+                "Do not rely on its details."
+            )
         try:
             await self.gateway.store.complete(lease.key, lease.token, screened)
         except Exception as exc:
             # The write happened. The lease will expire into "unknown", which is still safe.
             log.critical("Could not record a completed write: %s", type(exc).__name__)
         return self._success(tool, trail, screened)
+
+    @staticmethod
+    def _unexpected(tool: Tool, data: Any) -> bool:
+        if problem := tool.output_problem(data):
+            log.error("Tool %s returned an unexpected result: %s", tool.name, problem)
+        return problem is not None
 
     def _screen(self, tool: Tool, data: Any) -> dict[str, Any]:
         clean, warnings, suspicious = self.gateway.screener.screen(data)

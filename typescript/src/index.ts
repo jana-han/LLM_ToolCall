@@ -6,6 +6,7 @@ export {
   MemoryAudit,
   verifyAudit,
 } from "./audit.ts";
+export { doctor } from "./doctor.ts";
 export {
   ConfigurationError,
   NotPermitted,
@@ -15,6 +16,7 @@ export {
   TransientError,
 } from "./errors.ts";
 export {
+  type Action,
   Gateway,
   type GatewayOptions,
   type Middleware,
@@ -40,8 +42,12 @@ export {
   applied,
   defineTool,
   type JsonSchema,
+  type LimitScope,
   NOT_APPLIED,
   NotApplied,
+  type RateLimit,
+  type Requires,
+  type SpendLimit,
   Tool,
   type ToolOptions,
   type ToolSettings,

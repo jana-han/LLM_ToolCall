@@ -28,6 +28,34 @@ export class NotApplied {
 export const NOT_APPLIED: NotApplied = Object.freeze(new NotApplied());
 export type WriteStatus = Applied | NotApplied | undefined;
 
+export interface LimitScope {
+  windowMs: number;
+  /**
+   * Who shares the limit. A user or agent is counted within its tenant; `everyone` spans tenants.
+   * Default `user`.
+   */
+  per?: "user" | "agent" | "tenant" | "everyone";
+  /**
+   * Tools whose limits name the same group share one count, such as all tools that call the same
+   * provider. Give each of them the same limit. Default: each tool has its own count.
+   */
+  group?: string;
+}
+export interface RateLimit extends LimitScope {
+  calls: number;
+}
+export interface SpendLimit extends LimitScope {
+  amount: Amount;
+}
+const PER: readonly unknown[] = [undefined, "user", "agent", "tenant", "everyone"];
+
+/** A tool that must have succeeded earlier in the session. */
+export interface Requires {
+  tool: string;
+  /** Arguments that must have had the same value in both calls. */
+  same?: readonly string[];
+}
+
 /** Everything about a tool except its input and function. `A` is the type of its arguments. */
 export interface ToolSettings<A> {
   name: string;
@@ -40,6 +68,10 @@ export interface ToolSettings<A> {
   scopes?: readonly string[];
   /** Business rules on arguments: return a message to reject, or undefined to accept. */
   checks?: readonly ((args: A) => string | undefined)[];
+  /** Tools that must have succeeded earlier in the session. */
+  requires?: readonly (string | Requires)[];
+  /** The shape of the result, checked in its JSON form. */
+  output?: z.ZodType;
   timeoutMs?: number;
   retries?: number;
   untrustedOutput?: boolean;
@@ -53,15 +85,17 @@ export interface ToolSettings<A> {
   compensate?: (args: A, result: any) => { tool: string; args: JsonObject };
   cost?: (args: A) => Amount;
   maxCostPerCall?: Amount;
-  /** Per user and tool. */
-  rateLimit?: { calls: number; windowMs: number };
-  /** Per user and tool. */
-  spendLimit?: { amount: Amount; windowMs: number };
+  /** One limit, or several that must all have room. Per user and tool unless `per` says who. */
+  rateLimit?: RateLimit | readonly RateLimit[];
+  /** As `rateLimit`, for money. Needs `cost`. */
+  spendLimit?: SpendLimit | readonly SpendLimit[];
   approverScopes?: readonly string[];
   /** Ask the token provider for a token bound to this audience. */
   audience?: string;
   /** Hosts that `ctx.checkEgress` allows. */
   egress?: readonly string[];
+  /** What it is given leaves your systems: email, web search, fetching a URL, a webhook. */
+  sendsOut?: boolean;
   /** Argument names to hide from the audit log. Approvers still see them. */
   sensitive?: readonly (keyof A & string)[];
 }
@@ -89,6 +123,9 @@ export class Tool {
   readonly scopes: readonly string[];
   readonly timeoutMs: number;
   readonly retries: number;
+  readonly requires: readonly Required<Requires>[];
+  readonly rateLimits: readonly RateLimit[];
+  readonly spendLimits: readonly SpendLimit[];
   readonly inputSchema: JsonSchema;
   readonly validate: (raw: unknown) => Validated;
   readonly run: (args: any, ctx: ToolContext) => unknown;
@@ -123,6 +160,26 @@ export class Tool {
     if (!(this.timeoutMs > 0) || !Number.isInteger(this.retries) || this.retries < 0) {
       refuse("timeoutMs must be positive and retries a whole number");
     }
+    this.rateLimits = [settings.rateLimit ?? []].flat();
+    this.spendLimits = [settings.spendLimit ?? []].flat();
+    for (const limits of [this.rateLimits, this.spendLimits]) {
+      if (limits.some((x) => !PER.includes(x.per))) {
+        refuse("per must be user, agent, tenant or everyone");
+      }
+      const counts = limits.map((x) =>
+        canonicalJson([x.per ?? "user", x.group ?? null, x.windowMs]),
+      );
+      if (new Set(counts).size < counts.length) refuse("two limits would share one count");
+    }
+    this.requires = (settings.requires ?? []).map((r) =>
+      typeof r === "string" ? { tool: r, same: [] } : { tool: r.tool, same: r.same ?? [] },
+    );
+    for (const step of this.requires) {
+      if (step.tool === name) refuse("a tool cannot require itself");
+      const known = Object.keys((inputSchema.properties as object | undefined) ?? {});
+      const unknown = step.same.filter((key) => !known.includes(key));
+      if (unknown.length) refuse(`has no parameter ${unknown.join(", ")}`);
+    }
     this.inputSchema = inputSchema;
     this.validate = validate;
     this.run = run;
@@ -135,7 +192,27 @@ export class Tool {
       scopes: this.scopes.toSorted(),
       audience: settings.audience ?? null,
       egress: (settings.egress ?? []).toSorted(),
+      // Left out when empty, so that existing pins stay valid.
+      ...(this.requires.length && {
+        requires: this.requires.map((r) => canonicalJson([r.tool, r.same.toSorted()])).toSorted(),
+      }),
+      ...(settings.sendsOut && { sends_out: true }),
     });
+  }
+
+  /** How a result differs from `output`, for a developer, or undefined if it is as expected. */
+  outputProblem(value: unknown): string | undefined {
+    const { output } = this.settings;
+    if (!output) return undefined;
+    try {
+      const json = JSON.stringify(value);
+      const parsed = output.safeParse(json === undefined ? undefined : JSON.parse(json));
+      if (parsed.success) return undefined;
+      const issues = parsed.error.issues.slice(0, 10);
+      return issues.map((i) => `${i.path.join(".") || "result"}: ${i.message}`).join("; ");
+    } catch (error) {
+      return `could not be checked (${error instanceof Error ? error.name : "error"})`;
+    }
   }
 
   /** Provider-neutral definition: name, description and JSON Schema. */

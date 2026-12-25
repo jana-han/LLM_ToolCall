@@ -14,6 +14,7 @@ import { type Approval, MemoryStore, type Store } from "./store.ts";
 import {
   Applied,
   defineTool,
+  type LimitScope,
   NotApplied,
   type Tool,
   type ToolOptions,
@@ -43,7 +44,13 @@ const BACKOFF_CAP_MS = 8_000;
 const HOOK_TIMEOUT_MS = 10_000;
 const ABORT_GRACE_MS = 100;
 const MESSAGE_CAP = 2_000;
-const DEFAULT_BUDGET = { maxCalls: 50, maxMs: 900_000, maxSpend: null, maxIdenticalCalls: 3 };
+const DEFAULT_BUDGET = {
+  maxCalls: 50,
+  maxMs: 900_000,
+  maxSpend: null,
+  maxIdenticalCalls: 3,
+  maxInvalidCalls: 3,
+};
 
 /** Exchanges the user's identity for a short-lived token bound to one audience. */
 export type TokenProvider = (request: {
@@ -103,6 +110,15 @@ export interface GatewayOptions {
   backoffMs?: number;
 }
 
+/** A write that was asked for in a session, and what became of it. */
+export interface Action {
+  tool: string;
+  /** Sensitive ones are redacted. */
+  arguments: JsonObject;
+  /** The change was made only if `result.ok`. */
+  result: ToolResult;
+}
+
 /** Stops the pipeline with a result for the model. */
 class Refusal extends Error {
   readonly fields: Omit<ToolResultFields, "tool" | "callId">;
@@ -127,6 +143,7 @@ interface Trail {
   callId: string;
   tool?: Tool;
   arguments?: JsonObject;
+  canonical?: JsonObject;
   decision?: Decision;
   approval?: Approval;
   key?: string;
@@ -188,7 +205,7 @@ export class Gateway {
   /**
    * Start or continue a task. Reuse a `taskId` to resume after a crash: finished writes are
    * replayed, not repeated. Pass `tainted: true` when the conversation already holds untrusted
-   * content.
+   * content, and `sawSensitive: true` when it already holds sensitive data.
    */
   session(options: {
     principal: Principal;
@@ -196,6 +213,7 @@ export class Gateway {
     taskId?: string;
     budget?: Budget;
     tainted?: boolean;
+    sawSensitive?: boolean;
   }): Session {
     return new Session(this, options);
   }
@@ -279,10 +297,15 @@ export class Session {
   readonly budget: Required<Budget>;
   /** True once untrusted content has entered the session. */
   tainted: boolean;
+  /** True once a SENSITIVE_READ tool has run. */
+  sawSensitive: boolean;
+  readonly #invalid = new Map<string, number>();
   #spent = 0n;
   #calls = 0;
   readonly #seen = new Map<string, number>();
   readonly #started = performance.now();
+  readonly #done: { tool: string; args: JsonObject }[] = [];
+  readonly #actions = new Map<string, Action>();
 
   constructor(gateway: Gateway, options: Parameters<Gateway["session"]>[0]) {
     this.gateway = gateway;
@@ -298,11 +321,21 @@ export class Session {
       Object.assign(this.budget, { [key]: cap });
     }
     this.tainted = options.tainted ?? false;
+    this.sawSensitive = options.sawSensitive ?? false;
   }
 
   /** What this task has spent so far, as a decimal string. */
   get spent(): string {
     return fromUnits(this.#spent);
+  }
+
+  /**
+   * Every write asked for in this session, with its latest outcome. Compare it with what the agent
+   * tells the user. A call whose arguments were not valid is not listed. The list belongs to this
+   * object; the audit log is the lasting record.
+   */
+  actions(): Action[] {
+    return [...this.#actions.values()];
   }
 
   /** Tools this user and agent may use. Only offer these to the model. */
@@ -403,6 +436,7 @@ export class Session {
       fields.untrusted = true;
     }
     if (fields.untrusted) this.tainted = true;
+    if (ran && trail.tool?.tier === RiskTier.SENSITIVE_READ) this.sawSensitive = true;
     const clean = (text = "") => gw.screener.redactText(text).slice(0, MESSAGE_CAP);
     const result = new ToolResult({
       ...fields,
@@ -410,6 +444,7 @@ export class Session {
       fix: clean(fields.fix),
       idempotencyKey: trail.key,
     });
+    this.#remember(result, trail);
 
     try {
       await gw.audit.write({
@@ -444,6 +479,19 @@ export class Session {
     return result;
   }
 
+  #remember(result: ToolResult, trail: Trail): void {
+    const { tool, key } = trail;
+    if (!tool || !key) return;
+    if (result.ok) this.#done.push({ tool: tool.name, args: trail.canonical! });
+    if (!isWrite(tool.tier)) return;
+    const before = this.#actions.get(key)?.result;
+    // A later refusal of the same call does not undo what an earlier attempt did.
+    const settled = before?.ok || (before?.status === "unknown" && !trail.attempts);
+    if (result.ok || !settled) {
+      this.#actions.set(key, { tool: tool.name, arguments: trail.arguments!, result });
+    }
+  }
+
   async #pipeline(
     name: string,
     raw: unknown,
@@ -460,6 +508,9 @@ export class Session {
     // 2. Validate
     const args = this.#validate(tool, raw);
     trail.arguments = this.#redacted(tool, args.canonical);
+    trail.canonical = args.canonical;
+    const key = this.#idempotencyKey(tool, args, trail.callId);
+    trail.key = key;
     if (!resumed) this.#stopLoops(tool, args);
 
     // 3. Authorise
@@ -473,17 +524,20 @@ export class Session {
       );
     }
     const cost = this.#cost(tool, args);
-    const decision = decide(gw.policy, {
+    let decision = decide(gw.policy, {
       tool,
       arguments: structuredClone(args.canonical),
       principal,
       agent,
       tainted: this.tainted,
       cost: cost === undefined ? undefined : fromUnits(cost),
+      sawSensitive: this.sawSensitive,
     });
+    if (resumed && decision.control < Control.APPROVE) {
+      // What called for approval may be unknown to this session, but a person was asked.
+      decision = { control: Control.APPROVE, reason: "approval was requested for this call" };
+    }
     trail.decision = decision;
-    const key = this.#idempotencyKey(tool, args, trail.callId);
-    trail.key = key;
     const ctx = new ToolContext({
       principal,
       agent,
@@ -497,6 +551,7 @@ export class Session {
     if (decision.control === Control.DENY) {
       throw new Refusal("denied", "policy_denied", `Blocked by policy: ${decision.reason}.`);
     }
+    if (!resumed) this.#requireSteps(tool, args); // checked before the approval was asked for
     if (decision.control === Control.DRY_RUN) {
       const preview = await this.#preview(tool, args, ctx);
       return {
@@ -585,7 +640,41 @@ export class Session {
       throw error;
     }
     if (isWrite(tool.tier)) return this.#finishWrite(tool, trail, lease, data);
+    if (this.#unexpected(tool, data)) {
+      throw new Refusal(
+        "error",
+        "unexpected_output",
+        "The tool answered in an unexpected format, so its answer is withheld.",
+        { fix: "Do not guess the answer. Tell the user that this tool is not working." },
+      );
+    }
     return this.#success(tool, trail, this.#screen(tool, data), false);
+  }
+
+  #requireSteps(tool: Tool, args: Validated): void {
+    for (const step of tool.requires) {
+      const matches = (earlier: JsonObject) =>
+        step.same.every(
+          (key) =>
+            Object.hasOwn(earlier, key) &&
+            canonicalJson(earlier[key]) === canonicalJson(args.canonical[key] ?? null),
+        );
+      if (this.#done.some((d) => d.tool === step.tool && matches(d.args))) continue;
+      const detail = step.same.length ? ` with the same ${step.same.toSorted().join(", ")}` : "";
+      throw new Refusal(
+        "error",
+        "step_required",
+        `${step.tool} must succeed first${detail}. Nothing was changed.`,
+        { fix: `Call ${step.tool}${detail}, check its result, then call this again.` },
+      );
+    }
+  }
+
+  #unexpected(tool: Tool, data: unknown): boolean {
+    const problem = tool.outputProblem(data);
+    if (problem === undefined) return false;
+    this.gateway.onError(`${tool.name} returned an unexpected result`, problem);
+    return true;
   }
 
   async #execute(
@@ -732,23 +821,36 @@ export class Session {
   }
 
   #validate(tool: Tool, raw: unknown): Validated {
-    const bad = (message: string) => new ToolError(message, { code: "invalid_arguments" });
+    const bad = (message: string, fix: string) =>
+      new ToolError(message, { fix, code: "invalid_arguments" });
     try {
       if (typeof raw === "string") {
         try {
           raw = JSON.parse(raw || "{}");
         } catch {
-          throw bad("Arguments are not valid JSON.");
+          throw bad(
+            "Arguments are not valid JSON.",
+            "Send them again as one complete JSON object.",
+          );
         }
       }
       const args = tool.validate(raw ?? {});
       for (const check of tool.settings.checks ?? []) {
         const problem = check(tool.validate(args.canonical).values);
-        if (problem) throw bad(problem);
+        if (problem) throw bad(problem, "Correct the arguments and call again.");
       }
+      this.#invalid.delete(tool.name);
       return args;
     } catch (error) {
       if (!(error instanceof ToolError)) throw error;
+      const count = (this.#invalid.get(tool.name) ?? 0) + 1;
+      this.#invalid.set(tool.name, count);
+      const cap = this.budget.maxInvalidCalls;
+      if (cap !== null && count > cap) {
+        throw new Refusal("denied", "repeated_invalid", error.message, {
+          fix: "Stop calling this tool. Tell the user what information is missing.",
+        });
+      }
       throw new Refusal("error", error.code, error.message, { fix: error.fix });
     }
   }
@@ -796,12 +898,18 @@ export class Session {
 
   async #reserve(tool: Tool, cost: bigint | undefined): Promise<{ kind: string; id: string }[]> {
     const { store } = this.gateway;
-    const { rateLimit, spendLimit } = tool.settings;
+    const { rateLimits, spendLimits } = tool;
     const { maxSpend } = this.budget;
     const held: { kind: string; id: string }[] = [];
-    const take = async (kind: string, units: bigint, limit: bigint, windowMs: number) => {
-      const who = [kind, this.principal.tenant ?? "", this.principal.id, tool.name];
-      const id = await store.reserve(canonicalJson(who), units, limit, windowMs);
+    const take = async (
+      kind: string,
+      units: bigint,
+      most: bigint,
+      limit: LimitScope,
+      alone: boolean,
+    ) => {
+      const key = this.#limitKey(kind, tool, limit, alone);
+      const id = await store.reserve(key, units, most, limit.windowMs);
       if (id === undefined) {
         for (const h of held) await store.unreserve(h.id);
         throw new Refusal(
@@ -819,17 +927,35 @@ export class Session {
     // Taken before the first await, so parallel calls cannot both fit.
     this.#spent += cost ?? 0n;
     try {
-      if (rateLimit) {
-        await take("rate", toUnits(1), toUnits(rateLimit.calls), rateLimit.windowMs);
+      for (const rate of rateLimits) {
+        await take("rate", toUnits(1), toUnits(rate.calls), rate, rateLimits.length === 1);
       }
-      if (spendLimit && cost) {
-        await take("spend", cost, toUnits(spendLimit.amount), spendLimit.windowMs);
+      for (const spend of cost ? spendLimits : []) {
+        await take("spend", cost!, toUnits(spend.amount), spend, spendLimits.length === 1);
       }
     } catch (error) {
       this.#spent -= cost ?? 0n;
       throw error;
     }
     return held;
+  }
+
+  /** Names the count that a limit draws on. The Python package builds the same keys. */
+  #limitKey(kind: string, tool: Tool, limit: LimitScope, alone: boolean): string {
+    const { id: user, tenant = "" } = this.principal;
+    const { per = "user", group } = limit;
+    // The key that 0.1.0 used, so an upgrade does not reset what was already used.
+    if (alone && per === "user" && group === undefined) {
+      return canonicalJson([kind, tenant, user, tool.name]);
+    }
+    const who = {
+      user: [tenant, user],
+      agent: [tenant, this.agent.id],
+      tenant: [tenant],
+      everyone: [],
+    }[per];
+    const what = group === undefined ? ["tool", tool.name] : ["group", group];
+    return canonicalJson([kind, per, what, Math.round(limit.windowMs), who]);
   }
 
   async #token(tool: Tool): Promise<Token> {
@@ -926,6 +1052,13 @@ export class Session {
     data: unknown,
   ): Promise<ToolResultFields> {
     const screened = this.#screen(tool, data);
+    if (this.#unexpected(tool, data)) {
+      // The change was made, so this must not look like a failure.
+      (screened.warnings as string[]).push(
+        "The change was made, but this result is not in the expected format. " +
+          "Do not rely on its details.",
+      );
+    }
     try {
       await this.gateway.store.complete(lease.key, lease.token, screened);
     } catch (error) {

@@ -58,6 +58,7 @@ interface Write {
 
 /** State for one process, lost when it ends. For tests and first steps, not for real writes. */
 export class MemoryStore implements Store {
+  readonly inMemory = true;
   readonly #now: () => number;
   readonly #writes = new Map<string, Write>();
   readonly #approvals = new Map<string, Approval>();

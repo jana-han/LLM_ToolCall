@@ -5,12 +5,17 @@
 - [Policy](#policy)
 - [Approvals](#approvals)
 - [Failures and retries](#failures-and-retries)
+- [Steps that must come first](#steps-that-must-come-first)
+- [Check what comes back](#check-what-comes-back)
+- [What really happened](#what-really-happened)
 - [Limits](#limits)
 - [Delegated tokens](#delegated-tokens)
 - [Multi-step work](#multi-step-work)
+- [Agent frameworks](#agent-frameworks)
 - [MCP](#mcp)
 - [Load tools on demand](#load-tools-on-demand)
 - [Test and evaluate](#test-and-evaluate)
+- [Test tool selection](#test-tool-selection)
 - [Command line](#command-line)
 
 ## Define a tool
@@ -88,6 +93,21 @@ Gateway(
 The strictest answer wins: `AUTO < APPROVE < DRY_RUN < DENY`. A rule cannot relax a tier, and a rule
 that raises denies the call. To relax a tier, change `controls`.
 
+### Keep sensitive data in
+
+A search query or an email can carry data out. Mark every tool that passes its arguments outside your
+systems:
+
+```python
+@gateway.tool(tier=RiskTier.READ, owner="web", sends_out=True)
+async def web_search(query: str) -> list[str]: ...
+```
+
+Once a `SENSITIVE_READ` tool has run in the session, such a tool needs approval, so a person sees what
+would leave. `Policy(leak_control=Control.DENY)` blocks it instead. The gateway cannot tell which tools
+send data out, and data that reaches the session another way does not count: pass
+`saw_sensitive=True` for a conversation that already holds some.
+
 ## Approvals
 
 ```python
@@ -100,7 +120,10 @@ result = await session.resume(result.approval_id)
 
 `approver` is a `Principal` from your own login system. Never let the model, or anything it can
 call, reach `approve`. To resume in another process, use a shared store and open the session with the
-same user, agent and `task_id`.
+same user, agent and `task_id`. `resume` never runs a call without its approval.
+
+[`examples/approval_screen.py`](../examples/approval_screen.py) is a small web page for this. Copy it and
+connect your own login. Every value on an approval page may come from the model, so escape it.
 
 An approval is used up when execution starts. If the tool then fails, the next attempt needs a new
 one.
@@ -133,6 +156,61 @@ gap, because the late request and any new one then count as the same write.
 Identical writes run once per task. For a tool that should repeat, such as adding a log line, set
 `repeatable=True`; each provider call ID then counts as a new write.
 
+## Steps that must come first
+
+A model can call tools in the wrong order, or act on an order number it made up. `requires` names what
+must have succeeded earlier in the session:
+
+```python
+@gateway.tool(..., requires=[Requires("get_order", same={"order_id"})])
+async def refund_order(order_id: str, amount_pence: int) -> Refund: ...
+```
+
+`same` means that both calls had the same value, so looking up one order does not allow a refund on
+another. Without it, a name is enough: `requires=["log_in"]`.
+
+- A call that comes too early gets `step_required`, which tells the model what to call first. No
+  approval is asked for.
+- Calls in one turn count, if the earlier step is listed first and the later one is a write.
+- The session object remembers the steps. After a restart the model has to repeat them, but `resume` on
+  an approved call does not check again.
+- This checks that the step succeeded, not what it returned. Check facts, such as who owns the order,
+  inside the tool.
+
+## Check what comes back
+
+An API can change its answer without telling you. Give the type you expect as `output`: a Pydantic
+model, a `TypedDict` or a type such as `list[str]`. In TypeScript, give a Zod schema.
+
+```python
+@gateway.tool(..., output=Order)
+async def get_order(order_id: str) -> dict: ...
+```
+
+| Unexpected result of | What the model gets |
+| --- | --- |
+| A read | `unexpected_output`, without the data |
+| A write | `ok` with a warning, because the change was made. The data stays, as an undo step may need it |
+
+The log names the fields that differ, and not their values. In Python the check is strict: `"5"` is not
+an `int`. Fields that the type does not mention are allowed unless it forbids them.
+
+## What really happened
+
+An agent can say "I have refunded you" when the refund failed or still waits. `session.actions()` lists
+every write it asked for with its latest outcome, so your application can tell the user the truth:
+
+```python
+for action in session.actions():
+    if not action.ok:
+        show(f"{action.tool}: {action.result.status.value}. {action.result.message}")
+```
+
+You can also send that list to the model before it answers, and ask it to correct itself. If a reply
+speaks of a refund and the list has none, no valid call for it was made.
+
+The list belongs to one `Session` object. For the lasting record, use the audit log.
+
 ## Limits
 
 ```python
@@ -142,8 +220,41 @@ gateway.session(user, agent, budget=Budget(max_calls=30, max_seconds=600, max_sp
               cost=lambda a: a["amount"], max_cost_per_call=50, spend_limit=SpendLimit(500))
 ```
 
-Budgets belong to one `Session` object. Rate and spend limits are per user and tool, and live in the
-store. By default a session stops after 50 calls, 15 minutes, or 3 identical calls.
+Budgets belong to one `Session` object. Rate and spend limits live in the store, and count each user
+of a tool separately unless you say otherwise. By default a session stops after 50 calls, 15 minutes,
+or 3 identical calls. After 3 invalid calls in a row to one tool (`max_invalid_calls`), the model is told
+to stop and say what is missing. A valid call always gets through.
+
+### Shared limits
+
+A provider that allows 100 calls a minute does not care which user made them. `per` says who shares a
+limit, and tools that name the same `group` share one count:
+
+```python
+STRIPE = RateLimit(100, per_seconds=60, per="everyone", group="stripe")
+
+@gateway.tool(..., rate_limit=[RateLimit(10, per_seconds=60), STRIPE])  # 10 per user, 100 in all
+async def refund_order(...): ...
+
+@gateway.tool(..., rate_limit=STRIPE)
+async def find_payment(...): ...
+```
+
+| `per` | One count for |
+| --- | --- |
+| `"user"` (default) | Each user in a tenant |
+| `"agent"` | Each agent in a tenant, whoever it acts for |
+| `"tenant"` | Each tenant |
+| `"everyone"` | All tenants together |
+
+- `SpendLimit` takes the same two options, so a tenant can have a daily total for all refunds.
+- When you give several limits, all must have room. A call refused by one uses up none of the others.
+- Several hosts share counts only through a shared store, such as `PostgresStore`. Python and
+  TypeScript services then share them too.
+- The gateway counts calls, not attempts: a call with 2 retries can reach the provider 3 times. Set
+  the limit below the provider's own, or set `retries=0`.
+- One busy user can use up a shared limit. Keep a limit per user beside it.
+- Changing `per`, `group` or `per_seconds` starts a new count.
 
 ## Shared state
 
@@ -189,6 +300,19 @@ async with Saga(gateway.session(user, agent, task_id="trip-42")) as saga:
   same code with the same `task_id`; finished steps are replayed.
 - After a crash, do the same. This needs a durable store.
 - After a failure that was undone, start again with a **new** `task_id`.
+
+## Agent frameworks
+
+`session.functions()` returns your tools as plain async functions, with your names, parameters and
+docstrings. Each call goes through the gateway and returns the text for the model. Give names to pick
+some: `session.functions("get_order", "refund_order")`.
+
+- When a call waits for approval, the model is told so and the run goes on. Afterwards look at
+  `gateway.pending_approvals(tenant)`, decide, and call `session.resume(id)`.
+- Use one session per job, with the job's ID as `task_id`, so a second delivery repeats nothing.
+- Run the agent with its async method, such as `ainvoke` in LangChain.
+- Tools from MCP or a raw JSON Schema have no typed function. Use `tool.definition()` and
+  `session.call` for those.
 
 ## MCP
 
@@ -240,10 +364,52 @@ problems = report.problems(ReleaseGate(min_pass_k=0.9))
 injections and duplicate writes always fail the gate. Re-run it when the model, prompt, tools or
 policy change. See [`examples/release_gate.py`](../examples/release_gate.py).
 
+## Test tool selection
+
+The gateway refuses a call that is not allowed. It cannot tell that an allowed call was the wrong
+one. This test measures how often your model chooses the right tool. It runs no tools:
+
+```python
+from llm_toolcall.adapters import anthropic_calls, anthropic_tools
+from llm_toolcall.testing import SelectionCase, evaluate_selection
+
+cases = [
+    SelectionCase("What did order A-100 cost?", "get_order", {"order_id": "A-100"}),
+    SelectionCase("Refund £25 on A-100", {"refund_order", "get_order"}, {"amount_pence": 2_500}),
+    SelectionCase("Thanks, that is all!", None),  # no tool should be called
+]
+
+
+async def choose(request, tools):  # use your real model and system prompt
+    response = await client.messages.create(
+        tools=anthropic_tools(tools), messages=[{"role": "user", "content": request}], ...
+    )
+    return anthropic_calls(response)
+
+
+report = await evaluate_selection(cases, choose, session.tools(), k=5)
+print(report.summary())
+problems = report.problems(min_accuracy=0.95)
+```
+
+The summary shows what the model did instead, such as `2x called create_ticket, expected
+refund_order`.
+
+- Only the model's first turn is judged. If looking something up first is fine, list both tools.
+- Every call in that turn must be acceptable and have valid arguments. List only the argument values
+  that matter, and leave out free text.
+- Choosing a write that the case does not accept always fails the gate, whatever the accuracy.
+- For OpenAI, use `openai_responses_calls` or `openai_chat_calls`.
+
+Cases taken from real requests, above all from past mistakes, tell you most. When a case fails, look
+at the descriptions of the two tools first. Re-run it when the model, prompt or tools change. See
+[`examples/selection_test.py`](../examples/selection_test.py).
+
 ## Command line
 
 ```bash
 llm-toolcall inspect app.tools:gateway       # tools, tiers, owners, context cost
+llm-toolcall doctor app.tools:gateway        # exit 1 if the setup is not ready for production
 llm-toolcall lint app.tools:gateway          # advice on tool design
 llm-toolcall lock app.tools:gateway          # write tools.lock.json
 llm-toolcall check app.tools:gateway         # exit 1 if a tool changed

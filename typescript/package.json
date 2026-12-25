@@ -1,6 +1,6 @@
 {
   "name": "llm-toolcall",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Governed tool calling for LLM agents: the model proposes a call, a deterministic layer decides whether and how it runs.",
   "license": "Apache-2.0",
   "type": "module",

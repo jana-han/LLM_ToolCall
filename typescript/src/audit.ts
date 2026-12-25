@@ -54,6 +54,10 @@ export class JsonlAudit implements AuditSink {
     this.#previous = hash;
   }
 
+  get keyed(): boolean {
+    return this.#key !== undefined;
+  }
+
   close(): void {
     closeSync(this.#file);
   }

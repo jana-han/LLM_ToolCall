@@ -65,17 +65,27 @@ export function anthropicTools(
   });
 }
 
+interface AnthropicResponse {
+  content: readonly object[];
+  stop_reason: string | null;
+}
+
+/** The `tool_use` blocks of a Messages API response, without running them. */
+export function anthropicCalls(message: AnthropicResponse): ProposedCall[] {
+  const blocks = (message.content as any[]).filter((b) => b.type === "tool_use");
+  if (blocks.length && message.stop_reason !== "tool_use") {
+    throw new IncompleteResponse(`stop_reason is ${message.stop_reason}`);
+  }
+  return blocks.map((b) => ({ name: b.name, args: b.input, callId: b.id }));
+}
+
 /** Run the `tool_use` blocks of a Messages API response. */
 export async function runAnthropic(
   session: Session,
-  message: { content: readonly object[]; stop_reason: string | null },
+  message: AnthropicResponse,
 ): Promise<ToolTurn<AnthropicToolMessage> | undefined> {
-  const blocks = (message.content as any[]).filter((b) => b.type === "tool_use");
-  if (!blocks.length) return undefined;
-  if (message.stop_reason !== "tool_use") {
-    throw new IncompleteResponse(`stop_reason is ${message.stop_reason}`);
-  }
-  const calls = blocks.map((b) => ({ name: b.name, args: b.input, callId: b.id }));
+  const calls = anthropicCalls(message);
+  if (!calls.length) return undefined;
   // All results go back in one user message, which the API needs for parallel calls.
   return turn(session, calls, (results) => [
     {
@@ -110,23 +120,28 @@ export function openaiChatTools(tools: Iterable<Tool>): OpenAIChatTool[] {
   });
 }
 
+/** The tool calls in the first choice of a chat completion, without running them. */
+export function openaiChatCalls(completion: { choices: readonly object[] }): ProposedCall[] {
+  const choice = completion.choices[0] as any;
+  const toolCalls: any[] = choice?.message?.tool_calls ?? [];
+  // Some compatible servers report "stop" alongside complete tool calls.
+  if (toolCalls.length && !["tool_calls", "stop"].includes(choice.finish_reason)) {
+    throw new IncompleteResponse(`finish_reason is ${choice.finish_reason}`);
+  }
+  return toolCalls.map((c) => ({
+    name: c.function?.name ?? "",
+    args: c.function?.arguments,
+    callId: c.id,
+  }));
+}
+
 /** Run the tool calls in the first choice of a chat completion. */
 export async function runOpenAIChat(
   session: Session,
   completion: { choices: readonly object[] },
 ): Promise<ToolTurn<OpenAIChatToolMessage> | undefined> {
-  const choice = completion.choices[0] as any;
-  const toolCalls: any[] = choice?.message?.tool_calls ?? [];
-  if (!toolCalls.length) return undefined;
-  // Some compatible servers report "stop" alongside complete tool calls.
-  if (!["tool_calls", "stop"].includes(choice.finish_reason)) {
-    throw new IncompleteResponse(`finish_reason is ${choice.finish_reason}`);
-  }
-  const calls = toolCalls.map((c) => ({
-    name: c.function?.name ?? "",
-    args: c.function?.arguments,
-    callId: c.id,
-  }));
+  const calls = openaiChatCalls(completion);
+  if (!calls.length) return undefined;
   return turn(session, calls, (results) =>
     results.map((r) => ({ role: "tool", tool_call_id: r.callId, content: r.toModelText() })),
   );
@@ -158,17 +173,27 @@ export function openaiResponsesTools(tools: Iterable<Tool>): OpenAIResponsesTool
   });
 }
 
+interface OpenAIResponse {
+  output: readonly object[];
+  status?: string | null;
+}
+
+/** The `function_call` items of a Responses API response, without running them. */
+export function openaiResponsesCalls(response: OpenAIResponse): ProposedCall[] {
+  const items = (response.output as any[]).filter((i) => i.type === "function_call");
+  if (items.length && response.status !== "completed") {
+    throw new IncompleteResponse(`status is ${response.status}`);
+  }
+  return items.map((i) => ({ name: i.name, args: i.arguments, callId: i.call_id }));
+}
+
 /** Run the `function_call` items of a Responses API response. */
 export async function runOpenAIResponses(
   session: Session,
-  response: { output: readonly object[]; status?: string | null },
+  response: OpenAIResponse,
 ): Promise<ToolTurn<OpenAIFunctionOutput> | undefined> {
-  const items = (response.output as any[]).filter((i) => i.type === "function_call");
-  if (!items.length) return undefined;
-  if (response.status !== "completed") {
-    throw new IncompleteResponse(`status is ${response.status}`);
-  }
-  const calls = items.map((i) => ({ name: i.name, args: i.arguments, callId: i.call_id }));
+  const calls = openaiResponsesCalls(response);
+  if (!calls.length) return undefined;
   return turn(session, calls, (results) =>
     results.map((r) => ({
       type: "function_call_output",

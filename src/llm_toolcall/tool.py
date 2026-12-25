@@ -5,13 +5,14 @@ from __future__ import annotations
 import inspect
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, get_args, get_type_hints
+from typing import Any, Literal, get_args, get_type_hints
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, create_model
 from pydantic.fields import FieldInfo
+from pydantic_core import to_json
 
 from .errors import ConfigurationError, ToolError
 from .types import RiskTier, ToolContext, canonical_json, digest
@@ -36,20 +37,44 @@ class NotApplied:
     """Returned by ``check_status`` when the write definitely did not take effect."""
 
 
+Per = Literal["user", "agent", "tenant", "everyone"]
+"""Who shares a limit. A user or agent is counted within its tenant; ``everyone`` spans tenants."""
+
+
 @dataclass(frozen=True)
 class RateLimit:
-    """At most ``calls`` per user and tool within ``per_seconds``."""
+    """At most ``calls`` within ``per_seconds``, for each user of a tool unless ``per`` says who.
+
+    Tools whose limits name the same ``group`` share one count, such as all tools that call the
+    same provider. Give each of them the same limit.
+    """
 
     calls: int
     per_seconds: float = 60
+    per: Per = "user"
+    group: str | None = None
 
 
 @dataclass(frozen=True)
 class SpendLimit:
-    """At most ``amount`` per user and tool within ``per_seconds``."""
+    """At most ``amount`` within ``per_seconds``. ``per`` and ``group`` work as in RateLimit."""
 
     amount: Decimal | int | str
     per_seconds: float = 86_400
+    per: Per = "user"
+    group: str | None = None
+
+
+@dataclass(frozen=True)
+class Requires:
+    """A tool that must have succeeded earlier in the session.
+
+    ``same`` names arguments that must have had the same value in both calls:
+    ``Requires("get_order", same={"order_id"})``.
+    """
+
+    tool: str
+    same: Collection[str] = ()
 
 
 @dataclass(frozen=True)
@@ -74,6 +99,10 @@ class Tool:
     scopes: frozenset[str] = frozenset()
     # Business rules on arguments: return a message to reject, or None to accept.
     checks: Sequence[Callable[[Args], str | None]] = ()
+    # Tools that must have succeeded earlier in the session, by name or as Requires(...).
+    requires: Sequence[str | Requires] = ()
+    # The type of the result, checked strictly in its JSON form: a model, TypedDict, list[str]...
+    output: Any = None
     timeout_s: float = 30
     retries: int = 2
     untrusted_output: bool = False
@@ -86,13 +115,20 @@ class Tool:
     compensate: Callable[[Args, Any], tuple[str, Args]] | None = None
     cost: Callable[[Args], Decimal | int | str] | None = None
     max_cost_per_call: Decimal | int | str | None = None
-    rate_limit: RateLimit | None = None
-    spend_limit: SpendLimit | None = None
+    # One limit, or several that must all have room.
+    rate_limit: RateLimit | Sequence[RateLimit] | None = None
+    spend_limit: SpendLimit | Sequence[SpendLimit] | None = None
     approver_scopes: frozenset[str] = frozenset()
     audience: str | None = None
     egress: frozenset[str] = frozenset()
+    # What it is given leaves your systems: email, web search, fetching a URL, a webhook.
+    sends_out: bool = False
     sensitive: frozenset[str] = frozenset()
+    # The typed function's own parameters and docstring. None for a raw JSON Schema.
+    signature: inspect.Signature | None = field(default=None, repr=False)
+    doc: str = field(default="", repr=False)
     fingerprint: str = field(init=False)
+    _output: TypeAdapter[Any] | None = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.tier = RiskTier(self.tier)
@@ -115,19 +151,67 @@ class Tool:
             raise ConfigurationError(f"{self.name}: spend controls need a cost function")
         if self.timeout_s <= 0 or self.retries < 0:
             raise ConfigurationError(f"{self.name}: timeout must be positive, retries >= 0")
+        for limits in (self.rate_limits, self.spend_limits):
+            if any(limit.per not in get_args(Per) for limit in limits):
+                raise ConfigurationError(f"{self.name}: per must be one of {get_args(Per)}")
+            if len({(x.per, x.group, x.per_seconds) for x in limits}) < len(limits):
+                raise ConfigurationError(f"{self.name}: two limits would share one count")
+        if isinstance(self.requires, (str, Requires)):
+            raise ConfigurationError(f"{self.name}: requires must be a list")
+        for step in self.steps:
+            if step.tool == self.name:
+                raise ConfigurationError(f"{self.name}: a tool cannot require itself")
+            if isinstance(step.same, str):
+                raise ConfigurationError(f"{self.name}: same must be a collection, not a string")
+            if unknown := set(step.same) - set(self.input_schema.get("properties", {})):
+                raise ConfigurationError(f"{self.name}: has no parameter {sorted(unknown)}")
+        self._output = None if self.output is None else TypeAdapter(self.output)
         # Everything a reviewer approved about this tool. A change needs a new review.
-        self.fingerprint = digest(
-            {
-                "name": self.name,
-                "version": self.version,
-                "description": self.description,
-                "schema": self.input_schema,
-                "tier": int(self.tier),
-                "scopes": sorted(self.scopes),
-                "audience": self.audience,
-                "egress": sorted(self.egress),
-            }
-        )
+        reviewed = {
+            "name": self.name,
+            "version": self.version,
+            "description": self.description,
+            "schema": self.input_schema,
+            "tier": int(self.tier),
+            "scopes": sorted(self.scopes),
+            "audience": self.audience,
+            "egress": sorted(self.egress),
+        }
+        if self.requires:  # left out when empty, so that existing pins stay valid
+            reviewed["requires"] = sorted([r.tool, sorted(r.same)] for r in self.steps)
+        if self.sends_out:
+            reviewed["sends_out"] = True
+        self.fingerprint = digest(reviewed)
+
+    @property
+    def steps(self) -> list[Requires]:
+        """``requires`` in one form."""
+        return [Requires(r) if isinstance(r, str) else r for r in self.requires]
+
+    def output_problem(self, value: Any) -> str | None:
+        """How a result differs from ``output``, for a developer, or None if it is as expected."""
+        if self._output is None:
+            return None
+        try:
+            self._output.validate_json(to_json(value), strict=True)
+        except ValidationError as exc:
+            return "; ".join(
+                f"{'.'.join(map(str, e['loc'])) or 'result'}: {e['msg']}"
+                for e in exc.errors(include_input=False, include_url=False)[:10]
+            )
+        except Exception as exc:
+            return f"could not be checked ({type(exc).__name__})"
+        return None
+
+    @property
+    def rate_limits(self) -> tuple[RateLimit, ...]:
+        limit = self.rate_limit
+        return (limit,) if isinstance(limit, RateLimit) else tuple(limit or ())
+
+    @property
+    def spend_limits(self) -> tuple[SpendLimit, ...]:
+        limit = self.spend_limit
+        return (limit,) if isinstance(limit, SpendLimit) else tuple(limit or ())
 
     def definition(self) -> dict[str, Any]:
         """Provider-neutral definition: name, description and JSON Schema."""
@@ -153,6 +237,16 @@ class Tool:
         doc, param_docs = _parse_docstring(inspect.getdoc(fn) or "")
         model, names, ctx_param, sensitive = _build_model(fn, tool_name, param_docs)
 
+        hints = get_type_hints(fn, include_extras=True)
+        signature = inspect.Signature(
+            [
+                p.replace(annotation=hints[p.name])
+                for p in inspect.signature(fn).parameters.values()
+                if p.name != ctx_param
+            ],
+            return_annotation=str,
+        )
+
         def invoke(values: Args, ctx: ToolContext) -> MaybeAwaitable:
             extra = {ctx_param: ctx} if ctx_param else {}
             return fn(**values, **extra)
@@ -169,6 +263,8 @@ class Tool:
             invoke=invoke,
             is_async=inspect.iscoroutinefunction(fn),
             sensitive=frozenset(options.pop("sensitive", ())) | sensitive,
+            signature=signature,
+            doc=description or inspect.getdoc(fn) or "",
             **options,
         )
 

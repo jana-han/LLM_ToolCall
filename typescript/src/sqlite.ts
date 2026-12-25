@@ -4,12 +4,14 @@ import { SCHEMA, SqlStore, type Work } from "./sql.ts";
 
 /** Durable state for one host, in a file. */
 export class SqliteStore extends SqlStore {
+  readonly inMemory: boolean;
   readonly #db: DatabaseSync;
   readonly #clock: () => number;
 
   constructor(path: string, options: { clock?: () => number } = {}) {
     super();
     const file = path !== ":memory:";
+    this.inMemory = !file;
     // The file holds call arguments and results, so create it private to this user.
     if (file) closeSync(openSync(path, "a", 0o600));
     this.#clock = options.clock ?? Date.now;
