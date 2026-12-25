@@ -9,8 +9,8 @@ use case. Real use decides what moves up.
 - **Adapters for agent frameworks**, starting with LangChain and the OpenAI Agents SDK. Today the
   adapters cover the raw Anthropic and OpenAI APIs, so framework users have to connect tools
   themselves.
-- **An example approval screen.** A small web page that lists waiting calls and approves or rejects
-  them. Today you build this from `pending_approvals`, `approve` and `reject`.
+- **Approval notifications.** A hook that runs when a call starts waiting, so your code can post to
+  Slack, send an email or call a webhook. Today you have to poll `pending_approvals`.
 - **Live-model results.** Run the tool selection test and the refund demo against real models, often
   enough to publish pass^k. So far they have only run against scripted ones.
 - **The refund demo in TypeScript.**
@@ -19,7 +19,6 @@ use case. Real use decides what moves up.
 
 - **Remember untrusted content per task.** The flag lives on the `Session` object, so you must pass
   `tainted=True` when you continue a conversation in a new session. The store should hold it.
-- **Approval notifications.** A hook when a call starts waiting, for Slack, email or a webhook.
 - **Clean-up of old records.** Finished writes are kept until you delete them yourself.
 - **Encryption of stored arguments and results**, with a key you supply.
 - **Command line and tool linter for TypeScript.** Only Python has them.
@@ -32,6 +31,8 @@ use case. Real use decides what moves up.
 
 ## Under consideration
 
+- An example approval screen, if people ask for one. Most teams already have a place for approvals, and
+  a screen that can approve refunds needs their own login and permissions.
 - Letting an approver change arguments. The approval would have to bind to the new arguments and
   record both versions.
 - Approval by two people for the highest-risk calls.

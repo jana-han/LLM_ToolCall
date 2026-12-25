@@ -1,13 +1,13 @@
 # Changelog
 
-## Unreleased
+## Python 0.3.0 and TypeScript 0.2.0
 
-- Python and TypeScript: rate and spend limits can be shared by an agent, a tenant or everyone with
+- Rate and spend limits can be shared by an agent, a tenant or everyone with
   `per`, and by several tools with `group`. A tool can have several limits. Existing limits work as
   before and keep what was already used.
-- Python and TypeScript: `evaluate_selection` / `evaluateSelection` measures how often your model
+- `evaluate_selection` / `evaluateSelection` measures how often your model
   chooses the right tool, without running any.
-- Python and TypeScript: `anthropic_calls` / `anthropicCalls`, and the same for both OpenAI APIs, read
+- `anthropic_calls` / `anthropicCalls`, and the same for both OpenAI APIs, read
   the calls from a response without running them.
 
 ## Python 0.2.0
