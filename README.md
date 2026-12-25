@@ -47,6 +47,7 @@ tools = session.functions()
 | PydanticAI | `Agent(model, tools=tools)` |
 | LangChain and LangGraph | `create_agent(model, tools)` |
 | OpenAI Agents SDK | `Agent(name="desk", tools=[function_tool(t) for t in tools])` |
+| Vercel AI SDK (TypeScript, from 0.3.0) | `generateText({ model, tools: aiSdkTools(session), prompt })` |
 
 Refunds now wait for a person, run once per job even after a crash, and are written to a hash-chained
 log. Once the agent has read an email, its reversible writes need a person too. Pass
