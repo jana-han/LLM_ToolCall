@@ -311,7 +311,8 @@ some: `session.functions("get_order", "refund_order")`.
   `gateway.pending_approvals(tenant)`, decide, and call `session.resume(id)`.
 - Use one session per job, with the job's ID as `task_id`, so a second delivery repeats nothing.
 - Run the agent with its async method, such as `ainvoke` in LangChain.
-- Tools from MCP or a raw JSON Schema have no typed function. Use `tool.definition()` and
+- In TypeScript, `aiSdkTools(session)` from `llm-toolcall/adapters` does this for the Vercel AI SDK.
+- Tools from MCP or a raw JSON Schema have no typed Python function. Use `tool.definition()` and
   `session.call` for those.
 
 ## MCP
