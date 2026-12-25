@@ -8,8 +8,8 @@ dynamic = ["version"]
 description = "Governed tool calling for LLM agents: the model proposes a call, a deterministic layer decides whether and how it runs."
 readme = "README.md"
 requires-python = ">=3.10"
-license = "MIT"
-license-files = ["LICENSE"]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 keywords = ["llm", "agents", "tool-calling", "function-calling", "mcp", "guardrails", "governance"]
 classifiers = [
   "Development Status :: 4 - Beta",

@@ -128,4 +128,4 @@ control code that calls your functions or systems directly. See the
 - [Guide](docs/guide.md): tools, policy, approvals, failures, sagas, MCP, evaluation, CLI
 - [Security model](docs/security.md): what is enforced, and what is left to you
 - [Examples](examples): `quickstart.py` and `release_gate.py` run offline
-- [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [MIT licence](LICENSE)
+- [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Apache 2.0 licence](LICENSE)
