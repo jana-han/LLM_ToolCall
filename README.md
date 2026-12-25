@@ -90,7 +90,12 @@ messages += turn.messages  # after appending the assistant message
 
 ## TypeScript
 
-The [`typescript`](https://github.com/jana-han/LLM_ToolCall/tree/main/typescript#readme) folder holds a native package with the same controls:
+A native [npm package](https://github.com/jana-han/LLM_ToolCall/tree/main/typescript#readme) has the
+same controls:
+
+```bash
+npm install llm-toolcall zod
+```
 
 ```ts
 gateway.tool({

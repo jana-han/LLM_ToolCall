@@ -8,7 +8,7 @@
 - Store tables now start with `llm_toolcall_`. `SqliteStore` moves the state of a 0.1.0 file when it
   opens it, so stop every 0.1.0 process that uses the file first.
 
-## TypeScript 0.1.0 (unreleased)
+## TypeScript 0.1.0
 
 - First version, with the same controls as the Python package. It can share a PostgreSQL database
   with Python 0.2.0.
