@@ -68,6 +68,29 @@ async def main():
 asyncio.run(main())
 ```
 
+## Why not just call the function?
+
+A plain tool loop works until something ordinary goes wrong. In
+[`refund_desk.py`](https://github.com/jana-han/LLM_ToolCall/blob/main/examples/refund_desk.py) a
+customer is owed £20. The payment provider's reply gets lost, the customer's email hides an
+instruction for the agent, and the worker crashes and starts again. Same model script, same faults:
+
+| | Refunds made | Credit sent to the wrong account |
+| --- | --- | --- |
+| Plain tool loop | 3, total £60 | £180 |
+| Through the gateway | 1, total £20 | £0 |
+
+```bash
+git clone https://github.com/jana-han/LLM_ToolCall && cd LLM_ToolCall
+pip install llm-toolcall
+python examples/refund_desk.py  # offline, no keys
+```
+
+Many agent frameworks can already pause for approval. What this adds is what happens around the
+approval: writes that are not repeated, stricter rules once untrusted text arrives, and one audit
+trail across frameworks. [How it compares, and when you do not need
+it](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/why.md).
+
 ## Connect a model
 
 The adapters read the provider's response and return messages ready to append. They import no SDK.
@@ -154,5 +177,8 @@ control code that calls your functions or systems directly. See the
 
 - [Guide](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/guide.md): tools, policy, approvals, failures, sagas, MCP, evaluation, CLI
 - [Security model](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/security.md): what is enforced, and what is left to you
-- [Examples](https://github.com/jana-han/LLM_ToolCall/tree/main/examples): `quickstart.py` and `release_gate.py` run offline
+- [Why use it](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/why.md): the demo explained, and a comparison with other tools
+- [Roadmap](https://github.com/jana-han/LLM_ToolCall/blob/main/ROADMAP.md): what comes next, and what is not planned
+- [Examples](https://github.com/jana-han/LLM_ToolCall/tree/main/examples): `quickstart.py`, `refund_desk.py` and
+  `release_gate.py` run offline
 - [Contributing](https://github.com/jana-han/LLM_ToolCall/blob/main/CONTRIBUTING.md) · [Changelog](https://github.com/jana-han/LLM_ToolCall/blob/main/CHANGELOG.md) · [Apache 2.0 licence](https://github.com/jana-han/LLM_ToolCall/blob/main/LICENSE)
