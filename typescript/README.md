@@ -12,9 +12,6 @@ is a [Python version](https://github.com/jana-han/LLM_ToolCall#readme) with the 
 npm install llm-toolcall zod
 ```
 
-Until the first release is on npm, build it from source with `npm ci && npm pack` in this folder and
-install the `.tgz` file.
-
 ES modules only, Node.js 22.13 or later.
 
 ## Quick start

@@ -22,19 +22,17 @@ This is done: the first release created the project.
 
 ## Once: npm
 
-npm can only add a trusted publisher to a package that exists, so publish the first version yourself:
+Version 0.1.0 was published by hand, because npm only accepts a trusted publisher for a package that
+exists. To publish later versions from GitHub:
 
-```bash
-cd typescript
-npm ci
-npm login
-npm publish --access public
-```
+1. Create a GitHub environment called `npm`.
+2. On npmjs.com, open the package's settings and add GitHub Actions as a trusted publisher with the
+   owner and repository above, workflow `release.yml` and environment `npm`.
 
-Then create a GitHub environment called `npm`. On npmjs.com, open the package's settings and add
-GitHub Actions as a trusted publisher with the owner and repository above, workflow `release.yml` and
-environment `npm`. npm drops this setting if no release uses it within two days, so add it just
-before the next release.
+npm drops this setting if no release uses it within two days, so add it just before the next release.
+
+Publishing by hand needs two-factor authentication on your npm account. If npm stages the version,
+approve it on the package's page. It can take some minutes to become public.
 
 ## Each release
 
