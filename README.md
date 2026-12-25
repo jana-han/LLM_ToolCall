@@ -26,12 +26,6 @@ It works with any model or agent framework, in Python (the core needs only `pyda
 pip install llm-toolcall
 ```
 
-Until the first release is on PyPI, install from source instead:
-
-```bash
-pip install "llm-toolcall @ git+https://github.com/jana-han/LLM_ToolCall"
-```
-
 Needs Python 3.10 or later. Optional extras: `postgres` for state shared by several hosts, `mcp`
 (Python 3.11+), `otel` for OpenTelemetry, and `schema` for tools defined by raw JSON Schema.
 
