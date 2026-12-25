@@ -292,6 +292,7 @@ class SqliteStore(SqlStore):
         if path != ":memory:":
             self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
+        _upgrade(self._db)
 
     async def _run(self, lock: str, work: Callable[[Database, float], T]) -> T:
         # SQLite has one writer, so the immediate transaction already covers every ``lock``.
@@ -322,3 +323,34 @@ class _Sqlite:
 
     def change(self, sql: str, args: Sequence[Any]) -> int:
         return self.db.execute(sql, args).rowcount
+
+
+def _upgrade(db: sqlite3.Connection) -> None:
+    """Move the state of a 0.1.0 file, whose tables had no prefix. Losing it could repeat writes."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if any(
+            column["name"] == "lease_until" for column in db.execute("PRAGMA table_info(writes)")
+        ):
+            db.execute(
+                "INSERT INTO llm_toolcall_writes (key, state, token, lease_until, result) "
+                "SELECT key, state, token, lease_until, result FROM writes"
+            )
+            db.execute(
+                "INSERT INTO llm_toolcall_usage (id, key, amount, expires_at) "
+                "SELECT id, key, amount, expires_at FROM usage"
+            )
+            for row in db.execute("SELECT * FROM approvals").fetchall():
+                body = json.loads(row["body"])
+                values = {**dict(row), "created_at": body.pop("created_at")}
+                db.execute(
+                    f"INSERT INTO llm_toolcall_approvals ({', '.join(_COLUMNS)}, body) "  # noqa: S608
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (*(values[name] for name in _COLUMNS), json.dumps(body)),
+                )
+            for table in ("writes", "usage", "approvals"):
+                db.execute(f"DROP TABLE {table}")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+    db.execute("COMMIT")

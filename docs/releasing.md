@@ -44,8 +44,8 @@ before the next release.
 3. Tag that commit. The tag must match the version, or the release stops.
 
 ```bash
-git tag python-v0.1.0
-git push origin python-v0.1.0
+git tag python-v0.2.0
+git push origin python-v0.2.0
 ```
 
 Use `typescript-v0.1.1` for npm. A published version can never be replaced, only followed by a new

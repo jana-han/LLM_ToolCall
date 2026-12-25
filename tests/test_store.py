@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import sqlite3
 import uuid
 from dataclasses import replace
 from decimal import Decimal
@@ -127,3 +128,33 @@ def test_postgres_uses_its_own_clock_and_works_across_event_loops(key):
     assert asyncio.run(store.claim(key, 60)).state == "unknown"
     assert asyncio.run(store.claim(key, 60)).state == "in_progress"
     store.close()
+
+
+VERSION_0_1_0 = """
+CREATE TABLE writes (key TEXT PRIMARY KEY, state TEXT NOT NULL, token TEXT NOT NULL,
+  lease_until REAL NOT NULL, result TEXT);
+CREATE TABLE approvals (id TEXT PRIMARY KEY, binding TEXT NOT NULL, tenant TEXT NOT NULL,
+  status TEXT NOT NULL, expires_at REAL NOT NULL, approver TEXT NOT NULL, note TEXT NOT NULL,
+  body TEXT NOT NULL);
+CREATE TABLE usage (id TEXT PRIMARY KEY, key TEXT NOT NULL, amount TEXT NOT NULL,
+  expires_at REAL NOT NULL);
+INSERT INTO writes VALUES ('w', 'succeeded', 'x', 1, '7');
+INSERT INTO usage VALUES ('u', 'k', '2', 9e9);
+INSERT INTO approvals VALUES ('a', 'b', 'acme', 'approved', 9e9, 'alex', 'ok',
+  '{"tool": "t", "arguments": {}, "principal": "u", "agent": "g", "task_id": "t",
+    "call_id": "c", "reason": "r", "preview": null, "created_at": 5}');
+"""
+
+
+async def test_state_from_0_1_0_is_kept(tmp_path):
+    path = str(tmp_path / "state.db")
+    old = sqlite3.connect(path)
+    old.executescript(VERSION_0_1_0)
+    old.close()
+    for _ in range(2):  # the second time there is nothing left to move
+        store = SqliteStore(path)
+        assert (await store.claim("w", 1)).result == 7
+        assert not await store.reserve("k", Decimal(1), Decimal(2), 60)
+        approval = await store.get_approval("a")
+        assert approval and (approval.status, approval.created_at) == ("approved", 5)
+        store.close()

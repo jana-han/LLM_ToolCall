@@ -1,6 +1,6 @@
 # LLM ToolCall
 
-![Terminal demo: the quickstart, where a refund waits for approval before it runs](docs/demo.gif)
+![Terminal demo: the quickstart, where a refund waits for approval before it runs](https://raw.githubusercontent.com/jana-han/LLM_ToolCall/main/docs/demo.gif)
 
 **Let the model propose a tool call. Let ordinary code decide whether it runs.**
 

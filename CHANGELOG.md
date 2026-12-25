@@ -1,7 +1,20 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## Python 0.2.0 (unreleased)
 
-First version, for Python and TypeScript: gateway with risk tiers, delegated identity, bound approvals, idempotent writes,
-limits, output screening, audit and tracing; adapters for Anthropic, OpenAI and MCP; SQLite and
-PostgreSQL stores; sagas; fault injection and evaluation; command line (Python only).
+- `PostgresStore` shares state between several hosts. Install the `postgres` extra.
+- A sync write that runs past its timeout is held as `unknown` unless `check_status` finds it
+  applied. Before, `NotApplied` freed it for another try while its thread could still apply it.
+- Store tables now start with `llm_toolcall_`. `SqliteStore` moves the state of a 0.1.0 file when it
+  opens it, so stop every 0.1.0 process that uses the file first.
+
+## TypeScript 0.1.0 (unreleased)
+
+- First version, with the same controls as the Python package. It can share a PostgreSQL database
+  with Python 0.2.0.
+
+## Python 0.1.0
+
+First version: gateway with risk tiers, delegated identity, bound approvals, idempotent writes,
+limits, output screening, audit and tracing; adapters for Anthropic, OpenAI and MCP; sagas; fault
+injection and evaluation; command line.
