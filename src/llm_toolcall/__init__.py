@@ -8,18 +8,19 @@ from .errors import (
     ToolError,
     TransientError,
 )
-from .gateway import Gateway, Session, TokenProvider
+from .gateway import Action, Gateway, Session, TokenProvider
 from .policy import Budget, Control, Decision, Policy, PolicyRequest
 from .registry import Registry
 from .saga import Saga, SagaFailed, SagaPaused
 from .screening import Screener
 from .store import Approval, SqliteStore, Store
-from .tool import Applied, NotApplied, RateLimit, Sensitive, SpendLimit, Tool
+from .tool import Applied, NotApplied, RateLimit, Requires, Sensitive, SpendLimit, Tool
 from .types import Agent, Principal, RiskTier, Status, Token, ToolContext, ToolResult
 
 __version__ = "0.3.0"
 
 __all__ = [
+    "Action",
     "Agent",
     "Applied",
     "Approval",
@@ -41,6 +42,7 @@ __all__ = [
     "Principal",
     "RateLimit",
     "Registry",
+    "Requires",
     "RiskTier",
     "Saga",
     "SagaFailed",

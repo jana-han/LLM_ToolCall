@@ -49,6 +49,13 @@ export interface SpendLimit extends LimitScope {
 }
 const PER: readonly unknown[] = [undefined, "user", "agent", "tenant", "everyone"];
 
+/** A tool that must have succeeded earlier in the session. */
+export interface Requires {
+  tool: string;
+  /** Arguments that must have had the same value in both calls. */
+  same?: readonly string[];
+}
+
 /** Everything about a tool except its input and function. `A` is the type of its arguments. */
 export interface ToolSettings<A> {
   name: string;
@@ -61,6 +68,10 @@ export interface ToolSettings<A> {
   scopes?: readonly string[];
   /** Business rules on arguments: return a message to reject, or undefined to accept. */
   checks?: readonly ((args: A) => string | undefined)[];
+  /** Tools that must have succeeded earlier in the session. */
+  requires?: readonly (string | Requires)[];
+  /** The shape of the result, checked in its JSON form. */
+  output?: z.ZodType;
   timeoutMs?: number;
   retries?: number;
   untrustedOutput?: boolean;
@@ -110,6 +121,7 @@ export class Tool {
   readonly scopes: readonly string[];
   readonly timeoutMs: number;
   readonly retries: number;
+  readonly requires: readonly Required<Requires>[];
   readonly rateLimits: readonly RateLimit[];
   readonly spendLimits: readonly SpendLimit[];
   readonly inputSchema: JsonSchema;
@@ -157,6 +169,15 @@ export class Tool {
       );
       if (new Set(counts).size < counts.length) refuse("two limits would share one count");
     }
+    this.requires = (settings.requires ?? []).map((r) =>
+      typeof r === "string" ? { tool: r, same: [] } : { tool: r.tool, same: r.same ?? [] },
+    );
+    for (const step of this.requires) {
+      if (step.tool === name) refuse("a tool cannot require itself");
+      const known = Object.keys((inputSchema.properties as object | undefined) ?? {});
+      const unknown = step.same.filter((key) => !known.includes(key));
+      if (unknown.length) refuse(`has no parameter ${unknown.join(", ")}`);
+    }
     this.inputSchema = inputSchema;
     this.validate = validate;
     this.run = run;
@@ -169,7 +190,26 @@ export class Tool {
       scopes: this.scopes.toSorted(),
       audience: settings.audience ?? null,
       egress: (settings.egress ?? []).toSorted(),
+      // Left out when empty, so that existing pins stay valid.
+      ...(this.requires.length && {
+        requires: this.requires.map((r) => canonicalJson([r.tool, r.same.toSorted()])).toSorted(),
+      }),
     });
+  }
+
+  /** How a result differs from `output`, for a developer, or undefined if it is as expected. */
+  outputProblem(value: unknown): string | undefined {
+    const { output } = this.settings;
+    if (!output) return undefined;
+    try {
+      const json = JSON.stringify(value);
+      const parsed = output.safeParse(json === undefined ? undefined : JSON.parse(json));
+      if (parsed.success) return undefined;
+      const issues = parsed.error.issues.slice(0, 10);
+      return issues.map((i) => `${i.path.join(".") || "result"}: ${i.message}`).join("; ");
+    } catch (error) {
+      return `could not be checked (${error instanceof Error ? error.name : "error"})`;
+    }
   }
 
   /** Provider-neutral definition: name, description and JSON Schema. */

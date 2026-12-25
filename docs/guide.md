@@ -5,6 +5,9 @@
 - [Policy](#policy)
 - [Approvals](#approvals)
 - [Failures and retries](#failures-and-retries)
+- [Steps that must come first](#steps-that-must-come-first)
+- [Check what comes back](#check-what-comes-back)
+- [What really happened](#what-really-happened)
 - [Limits](#limits)
 - [Delegated tokens](#delegated-tokens)
 - [Multi-step work](#multi-step-work)
@@ -136,6 +139,61 @@ gap, because the late request and any new one then count as the same write.
 
 Identical writes run once per task. For a tool that should repeat, such as adding a log line, set
 `repeatable=True`; each provider call ID then counts as a new write.
+
+## Steps that must come first
+
+A model can call tools in the wrong order, or act on an order number it made up. `requires` names what
+must have succeeded earlier in the session:
+
+```python
+@gateway.tool(..., requires=[Requires("get_order", same={"order_id"})])
+async def refund_order(order_id: str, amount_pence: int) -> Refund: ...
+```
+
+`same` means that both calls had the same value, so looking up one order does not allow a refund on
+another. Without it, a name is enough: `requires=["log_in"]`.
+
+- A call that comes too early gets `step_required`, which tells the model what to call first. No
+  approval is asked for.
+- Calls in one turn count, if the earlier step is listed first and the later one is a write.
+- The session object remembers the steps. After a restart the model has to repeat them, but `resume` on
+  an approved call does not check again.
+- This checks that the step succeeded, not what it returned. Check facts, such as who owns the order,
+  inside the tool.
+
+## Check what comes back
+
+An API can change its answer without telling you. Give the type you expect as `output`: a Pydantic
+model, a `TypedDict` or a type such as `list[str]`. In TypeScript, give a Zod schema.
+
+```python
+@gateway.tool(..., output=Order)
+async def get_order(order_id: str) -> dict: ...
+```
+
+| Unexpected result of | What the model gets |
+| --- | --- |
+| A read | `unexpected_output`, without the data |
+| A write | `ok` with a warning, because the change was made. The data stays, as an undo step may need it |
+
+The log names the fields that differ, and not their values. In Python the check is strict: `"5"` is not
+an `int`. Fields that the type does not mention are allowed unless it forbids them.
+
+## What really happened
+
+An agent can say "I have refunded you" when the refund failed or still waits. `session.actions()` lists
+every write it asked for with its latest outcome, so your application can tell the user the truth:
+
+```python
+for action in session.actions():
+    if not action.ok:
+        show(f"{action.tool}: {action.result.status.value}. {action.result.message}")
+```
+
+You can also send that list to the model before it answers, and ask it to correct itself. If a reply
+speaks of a refund and the list has none, no valid call for it was made.
+
+The list belongs to one `Session` object. For the lasting record, use the audit log.
 
 ## Limits
 

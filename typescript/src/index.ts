@@ -15,6 +15,7 @@ export {
   TransientError,
 } from "./errors.ts";
 export {
+  type Action,
   Gateway,
   type GatewayOptions,
   type Middleware,
@@ -44,6 +45,7 @@ export {
   NOT_APPLIED,
   NotApplied,
   type RateLimit,
+  type Requires,
   type SpendLimit,
   Tool,
   type ToolOptions,

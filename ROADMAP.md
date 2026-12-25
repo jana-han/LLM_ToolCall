@@ -15,19 +15,7 @@ use case. Real use decides what moves up.
   enough to publish pass^k. So far they have only run against scripted ones.
 - **The refund demo in TypeScript.**
 
-## Next: close the gaps in the tool-call lifecycle
-
-[What it does about each failure](docs/failures.md) lists what is covered today. Missing:
-
-- **Check results against a schema**, so a changed API response is an error and not a surprise for the
-  model.
-- **Required earlier steps.** Let a tool name the calls that must have succeeded first in the task, so
-  a refund cannot run before the order was looked up.
-- **A record to check the final answer against.** List what really happened in a task, so your
-  application can catch an agent that reports success after a failure.
-- **A lint warning for tools that look alike.**
-
-## Then: easier to run in production
+## Next: easier to run in production
 
 - **Remember untrusted content per task.** The flag lives on the `Session` object, so you must pass
   `tainted=True` when you continue a conversation in a new session. The store should hold it.

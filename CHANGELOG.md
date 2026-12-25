@@ -9,6 +9,13 @@
   chooses the right tool, without running any.
 - `anthropic_calls` / `anthropicCalls`, and the same for both OpenAI APIs, read
   the calls from a response without running them.
+- `requires` names tools that must have succeeded earlier in the session, with the same arguments if you
+  wish.
+- `output` checks a result against a type or Zod schema.
+- `session.actions()` lists every write asked for and what became of it.
+- `lint` (Python) warns about tools that look alike and about steps that can never succeed.
+- A call refused for repetition or missing scopes now has its idempotency key in the result and audit
+  log.
 - New example: a web page where a person approves or rejects waiting calls.
 
 ## Python 0.2.0

@@ -5,13 +5,14 @@ from __future__ import annotations
 import inspect
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Literal, get_args, get_type_hints
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, create_model
 from pydantic.fields import FieldInfo
+from pydantic_core import to_json
 
 from .errors import ConfigurationError, ToolError
 from .types import RiskTier, ToolContext, canonical_json, digest
@@ -65,6 +66,18 @@ class SpendLimit:
 
 
 @dataclass(frozen=True)
+class Requires:
+    """A tool that must have succeeded earlier in the session.
+
+    ``same`` names arguments that must have had the same value in both calls:
+    ``Requires("get_order", same={"order_id"})``.
+    """
+
+    tool: str
+    same: Collection[str] = ()
+
+
+@dataclass(frozen=True)
 class Validated:
     canonical: Args  # exact JSON form: hashed, approved and audited
     values: Args  # typed Python values: passed to the tool
@@ -86,6 +99,10 @@ class Tool:
     scopes: frozenset[str] = frozenset()
     # Business rules on arguments: return a message to reject, or None to accept.
     checks: Sequence[Callable[[Args], str | None]] = ()
+    # Tools that must have succeeded earlier in the session, by name or as Requires(...).
+    requires: Sequence[str | Requires] = ()
+    # The type of the result, checked strictly in its JSON form: a model, TypedDict, list[str]...
+    output: Any = None
     timeout_s: float = 30
     retries: int = 2
     untrusted_output: bool = False
@@ -106,6 +123,7 @@ class Tool:
     egress: frozenset[str] = frozenset()
     sensitive: frozenset[str] = frozenset()
     fingerprint: str = field(init=False)
+    _output: TypeAdapter[Any] | None = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.tier = RiskTier(self.tier)
@@ -133,19 +151,50 @@ class Tool:
                 raise ConfigurationError(f"{self.name}: per must be one of {get_args(Per)}")
             if len({(x.per, x.group, x.per_seconds) for x in limits}) < len(limits):
                 raise ConfigurationError(f"{self.name}: two limits would share one count")
+        if isinstance(self.requires, (str, Requires)):
+            raise ConfigurationError(f"{self.name}: requires must be a list")
+        for step in self.steps:
+            if step.tool == self.name:
+                raise ConfigurationError(f"{self.name}: a tool cannot require itself")
+            if isinstance(step.same, str):
+                raise ConfigurationError(f"{self.name}: same must be a collection, not a string")
+            if unknown := set(step.same) - set(self.input_schema.get("properties", {})):
+                raise ConfigurationError(f"{self.name}: has no parameter {sorted(unknown)}")
+        self._output = None if self.output is None else TypeAdapter(self.output)
         # Everything a reviewer approved about this tool. A change needs a new review.
-        self.fingerprint = digest(
-            {
-                "name": self.name,
-                "version": self.version,
-                "description": self.description,
-                "schema": self.input_schema,
-                "tier": int(self.tier),
-                "scopes": sorted(self.scopes),
-                "audience": self.audience,
-                "egress": sorted(self.egress),
-            }
-        )
+        reviewed = {
+            "name": self.name,
+            "version": self.version,
+            "description": self.description,
+            "schema": self.input_schema,
+            "tier": int(self.tier),
+            "scopes": sorted(self.scopes),
+            "audience": self.audience,
+            "egress": sorted(self.egress),
+        }
+        if self.requires:  # left out when empty, so that existing pins stay valid
+            reviewed["requires"] = sorted([r.tool, sorted(r.same)] for r in self.steps)
+        self.fingerprint = digest(reviewed)
+
+    @property
+    def steps(self) -> list[Requires]:
+        """``requires`` in one form."""
+        return [Requires(r) if isinstance(r, str) else r for r in self.requires]
+
+    def output_problem(self, value: Any) -> str | None:
+        """How a result differs from ``output``, for a developer, or None if it is as expected."""
+        if self._output is None:
+            return None
+        try:
+            self._output.validate_json(to_json(value), strict=True)
+        except ValidationError as exc:
+            return "; ".join(
+                f"{'.'.join(map(str, e['loc'])) or 'result'}: {e['msg']}"
+                for e in exc.errors(include_input=False, include_url=False)[:10]
+            )
+        except Exception as exc:
+            return f"could not be checked ({type(exc).__name__})"
+        return None
 
     @property
     def rate_limits(self) -> tuple[RateLimit, ...]:

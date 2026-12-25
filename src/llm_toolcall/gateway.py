@@ -65,6 +65,20 @@ Invoker = Callable[[Tool, Args, ToolContext], Awaitable[Any]]
 Middleware = Callable[[Tool, Args, ToolContext, Invoker], Awaitable[Any]]
 
 
+@dataclass(frozen=True)
+class Action:
+    """A write that was asked for in a session, and what became of it."""
+
+    tool: str
+    arguments: Mapping[str, Any]  # sensitive ones are redacted
+    result: ToolResult
+
+    @property
+    def ok(self) -> bool:
+        """True only if the change was made."""
+        return self.result.ok
+
+
 class _Refusal(Exception):
     """Stops the pipeline with a result for the model."""
 
@@ -80,6 +94,7 @@ class _Trail:
     call_id: str
     tool: Tool | None = None
     arguments: Any = None
+    canonical: Args = field(default_factory=dict)
     decision: Decision | None = None
     approval_id: str | None = None
     approver: str | None = None
@@ -234,6 +249,16 @@ class Session:
     calls: int = 0
     _seen: Counter[str] = field(default_factory=Counter, repr=False)
     _started: float = field(default_factory=time.monotonic, repr=False)
+    _done: list[tuple[str, Args]] = field(default_factory=list, repr=False)
+    _actions: dict[str, Action] = field(default_factory=dict, repr=False)
+
+    def actions(self) -> list[Action]:
+        """Every write asked for in this session, with its latest outcome.
+
+        Compare it with what the agent tells the user. A call whose arguments were not valid is
+        not listed. The list belongs to this object; the audit log is the lasting record.
+        """
+        return list(self._actions.values())
 
     def tools(self) -> list[Tool]:
         """Tools this user and agent may use. Only offer these to the model."""
@@ -312,6 +337,8 @@ class Session:
             except _Refusal as refusal:
                 result = self._refused(name, call_id, refusal)
             except asyncio.CancelledError:
+                if trail.attempts:
+                    self._remember(self._refused(name, call_id, self._unknown_refusal()), trail)
                 self._audit_outcome(name, trail, "cancelled", "cancelled", started)
                 finish_span(span, {}, "cancelled")
                 raise
@@ -336,6 +363,7 @@ class Session:
             if ran and trail.tool and trail.tool.untrusted_output:
                 # Error text from an untrusted source can carry instructions too.
                 result.untrusted = self.tainted = True
+            self._remember(result, trail)
             self._audit_outcome(name, trail, result.status.value, result.code, started, result)
             finish_span(
                 span,
@@ -351,6 +379,22 @@ class Session:
                 "" if result.ok or result.status is Status.DRY_RUN else result.code,
             )
         return result
+
+    def _remember(self, result: ToolResult, trail: _Trail) -> None:
+        tool, key = trail.tool, trail.key
+        if tool is None or key is None:
+            return
+        if result.ok:
+            self._done.append((tool.name, trail.canonical))
+        if not tool.tier.is_write:
+            return
+        before = self._actions.get(key)
+        # A later refusal of the same call does not undo what an earlier attempt did.
+        settled = before and (
+            before.ok or (before.result.status is Status.UNKNOWN and not trail.attempts)
+        )
+        if result.ok or not settled:
+            self._actions[key] = Action(tool.name, trail.arguments, result)
 
     @staticmethod
     def _refused(name: str, call_id: str, stop: _Refusal) -> ToolResult:
@@ -368,6 +412,8 @@ class Session:
         # 2. Validate
         args = self._validate(tool, raw)
         trail.arguments = self._redacted(tool, args.canonical)
+        trail.canonical = args.canonical
+        key = trail.key = self._idempotency_key(tool, args, trail.call_id)
         self._stop_loops(tool, args, resumed)
 
         # 3. Authorise
@@ -382,12 +428,13 @@ class Session:
         trail.decision = decision = gw.policy.decide(
             PolicyRequest(tool, args.canonical, self.principal, self.agent, self.tainted, cost)
         )
-        key = trail.key = self._idempotency_key(tool, args, trail.call_id)
         ctx = ToolContext(
             self.principal, self.agent, self.task_id, trail.call_id, key, egress=tool.egress
         )
         if decision.control is Control.DENY:
             raise _Refusal(Status.DENIED, "policy_denied", f"Blocked by policy: {decision.reason}.")
+        if not resumed:  # checked before the approval was asked for
+            self._require_steps(tool, args)
         if decision.control is Control.DRY_RUN:
             preview = await self._preview(tool, args, ctx)
             return ToolResult(
@@ -474,6 +521,13 @@ class Session:
             raise
         if tool.tier.is_write:
             return await self._finish_write(tool, trail, lease, data)
+        if self._unexpected(tool, data):
+            raise _Refusal(
+                Status.ERROR,
+                "unexpected_output",
+                "The tool answered in an unexpected format, so its answer is withheld.",
+                fix="Do not guess the answer. Tell the user that this tool is not working.",
+            )
         return self._success(tool, trail, self._screen(tool, data))
 
     async def _execute(
@@ -654,6 +708,22 @@ class Session:
                 fix="Use the earlier result or try a different approach.",
             )
 
+    def _require_steps(self, tool: Tool, args: Validated) -> None:
+        for step in tool.steps:
+            same = {name: args.canonical.get(name) for name in step.same}
+            if any(
+                name == step.tool and all(k in earlier and earlier[k] == v for k, v in same.items())
+                for name, earlier in self._done
+            ):
+                continue
+            detail = f" with the same {', '.join(sorted(same))}" if same else ""
+            raise _Refusal(
+                Status.ERROR,
+                "step_required",
+                f"{step.tool} must succeed first{detail}. Nothing was changed.",
+                fix=f"Call {step.tool}{detail}, check its result, then call this again.",
+            )
+
     def _missing_scopes(self, tool: Tool) -> frozenset[str]:
         return tool.scopes - (self.principal.scopes & self.agent.scopes)
 
@@ -809,12 +879,24 @@ class Session:
         self, tool: Tool, trail: _Trail, lease: _Lease, data: Any
     ) -> ToolResult:
         screened = self._screen(tool, data)
+        if self._unexpected(tool, data):
+            # The change was made, so this must not look like a failure.
+            screened["warnings"].append(
+                "The change was made, but this result is not in the expected format. "
+                "Do not rely on its details."
+            )
         try:
             await self.gateway.store.complete(lease.key, lease.token, screened)
         except Exception as exc:
             # The write happened. The lease will expire into "unknown", which is still safe.
             log.critical("Could not record a completed write: %s", type(exc).__name__)
         return self._success(tool, trail, screened)
+
+    @staticmethod
+    def _unexpected(tool: Tool, data: Any) -> bool:
+        if problem := tool.output_problem(data):
+            log.error("Tool %s returned an unexpected result: %s", tool.name, problem)
+        return problem is not None
 
     def _screen(self, tool: Tool, data: Any) -> dict[str, Any]:
         clean, warnings, suspicious = self.gateway.screener.screen(data)
