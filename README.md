@@ -179,7 +179,8 @@ control code that calls your functions or systems directly. See the
 - [Guide](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/guide.md): tools, policy, approvals, failures, sagas, MCP, evaluation, CLI
 - [Security model](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/security.md): what is enforced, and what is left to you
 - [Why use it](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/why.md): the demo explained, and a comparison with other tools
+- [Failure coverage](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/failures.md): 20 ways tool calls go wrong, and which of them this handles
 - [Roadmap](https://github.com/jana-han/LLM_ToolCall/blob/main/ROADMAP.md): what comes next, and what is not planned
-- [Examples](https://github.com/jana-han/LLM_ToolCall/tree/main/examples): `quickstart.py`, `refund_desk.py` and
-  `release_gate.py` run offline
+- [Examples](https://github.com/jana-han/LLM_ToolCall/tree/main/examples): `quickstart.py`, `refund_desk.py`,
+  `approval_screen.py` and `release_gate.py` run offline
 - [Contributing](https://github.com/jana-han/LLM_ToolCall/blob/main/CONTRIBUTING.md) · [Changelog](https://github.com/jana-han/LLM_ToolCall/blob/main/CHANGELOG.md) · [Apache 2.0 licence](https://github.com/jana-han/LLM_ToolCall/blob/main/LICENSE)

@@ -9,6 +9,7 @@
   chooses the right tool, without running any.
 - `anthropic_calls` / `anthropicCalls`, and the same for both OpenAI APIs, read
   the calls from a response without running them.
+- New example: a web page where a person approves or rejects waiting calls.
 
 ## Python 0.2.0
 

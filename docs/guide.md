@@ -103,6 +103,9 @@ result = await session.resume(result.approval_id)
 call, reach `approve`. To resume in another process, use a shared store and open the session with the
 same user, agent and `task_id`.
 
+[`examples/approval_screen.py`](../examples/approval_screen.py) is a small web page for this. Copy it and
+connect your own login. Every value on an approval page may come from the model, so escape it.
+
 An approval is used up when execution starts. If the tool then fails, the next attempt needs a new
 one.
 
