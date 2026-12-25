@@ -1,5 +1,7 @@
 import asyncio
 import json
+import threading
+import time
 
 import pytest
 from conftest import AGENT, MANAGER, USER, add_write, events, session
@@ -375,6 +377,26 @@ async def test_slow_tools_time_out(gateway):
     assert result.code == "timeout" and events(gateway)[-1]["attempts"] == 2
 
 
+async def test_sync_write_that_outlives_its_timeout_is_held(gateway):
+    done = threading.Event()
+
+    @gateway.tool(
+        tier=RiskTier.REVERSIBLE_WRITE,
+        owner="o",
+        scopes={"tickets:write"},
+        timeout_s=0.05,
+        check_status=lambda args, ctx: NotApplied,  # true now, but the thread runs on
+    )
+    def slow() -> None:
+        """Write slowly."""
+        time.sleep(0.2)
+        done.set()
+
+    result = await session(gateway).call("slow")
+    assert result.status is Status.UNKNOWN
+    assert await asyncio.to_thread(done.wait, 5)
+
+
 async def test_cancelled_write_is_held_as_unknown(gateway):
     began = asyncio.Event()
 
@@ -402,7 +424,7 @@ async def test_restart_replays_finished_work_and_holds_interrupted_work(tmp_path
     crashed = await session(first, task_id="t1").call("create_ticket", {"title": "b"})
     await first.store.resolve(crashed.idempotency_key, False, None)
     first.store._db.execute(  # as if the process died in the middle of "b"
-        "UPDATE writes SET state='in_progress', lease_until=? WHERE key=?",
+        "UPDATE llm_toolcall_writes SET state='in_progress', lease_until=? WHERE key=?",
         (clock.now + 10, crashed.idempotency_key),
     )
     first.store.close()

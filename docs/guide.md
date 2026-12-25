@@ -38,7 +38,8 @@ async def create_ticket(
   sees it.
 - `Annotated[str, Sensitive()]` hides an argument from the audit log. Approvers still see it.
 - Functions may be sync or async. Sync ones run in a thread, which Python cannot stop: after a
-  timeout the thread runs on, so also set a timeout in your HTTP or database client.
+  timeout the thread runs on, so also set a timeout in your HTTP or database client. A sync write
+  that runs out of time is held as `unknown` unless `check_status` finds it applied.
 
 | Tier | Use for | Default |
 | --- | --- | --- |
@@ -144,6 +145,30 @@ gateway.session(user, agent, budget=Budget(max_calls=30, max_seconds=600, max_sp
 Budgets belong to one `Session` object. Rate and spend limits are per user and tool, and live in the
 store. By default a session stops after 50 calls, 15 minutes, or 3 identical calls.
 
+## Shared state
+
+Idempotency records, approvals and limits live in the store.
+
+| Store | Use for |
+| --- | --- |
+| `SqliteStore()` | Tests. In memory, lost on restart |
+| `SqliteStore("state.db")` | One host, any number of processes |
+| `PostgresStore(url)` | Several hosts |
+
+```python
+# pip install "llm-toolcall[postgres]" "psycopg[binary]"
+from llm_toolcall.postgres import PostgresStore
+
+gateway = Gateway(store=PostgresStore("postgresql://app@db/agents"), digest_key=KEY)
+```
+
+It creates three `llm_toolcall_` tables. If the role may not do that, run `llm_toolcall.store.SCHEMA`
+in your migrations and pass `create_tables=False`. Every operation is a short transaction under an
+advisory lock, so a pooler in transaction mode is fine. Use the same `digest_key` on every host.
+
+Finished writes are kept for as long as you keep them: deleting rows from `llm_toolcall_writes` lets
+those writes run again if their task is resumed.
+
 ## Delegated tokens
 
 Set `audience` on a tool and give the gateway a `token_provider` that exchanges the user's identity
@@ -189,7 +214,7 @@ async with Client("https://mcp.example.com/mcp") as client:
 
 Their output counts as untrusted, so later writes in that session need approval.
 
-To use governed tools from another language, serve them over MCP. See
+To use governed tools from a language other than Python or TypeScript, serve them over MCP. See
 [`examples/mcp_server.py`](../examples/mcp_server.py).
 
 ## Load tools on demand

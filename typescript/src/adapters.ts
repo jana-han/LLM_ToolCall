@@ -1,0 +1,179 @@
+/**
+ * Provider formats in, provider formats out. No provider SDK is imported.
+ *
+ * Each `run*` function takes the provider's response, runs its tool calls and returns a turn, or
+ * `undefined` when the model asked for no tools, which normally means it is finished. Append
+ * `turn.messages` to the conversation, after the assistant's own message.
+ */
+import type { ProposedCall, Session } from "./gateway.ts";
+import type { JsonSchema, Tool } from "./tool.ts";
+import type { ToolResult } from "./types.ts";
+
+/** The model stopped early, so its tool calls may be cut off and were not run. */
+export class IncompleteResponse extends Error {
+  override readonly name = "IncompleteResponse";
+}
+
+export interface ToolTurn<Message> {
+  results: ToolResult[];
+  /** Results that are waiting for a person's approval. */
+  pending: ToolResult[];
+  messages: Message[];
+}
+
+async function turn<M>(
+  session: Session,
+  calls: ProposedCall[],
+  render: (results: ToolResult[]) => M[],
+): Promise<ToolTurn<M>> {
+  const results = await session.callMany(calls);
+  const pending = results.filter((r) => r.status === "approval_required");
+  return { results, pending, messages: render(results) };
+}
+
+// -- Anthropic Messages API ------------------------------------------------------------------
+
+export interface AnthropicTool {
+  name: string;
+  description: string;
+  input_schema: JsonSchema;
+  strict?: boolean;
+  defer_loading?: boolean;
+}
+export interface AnthropicToolMessage {
+  role: "user";
+  content: { type: "tool_result"; tool_use_id: string; content: string; is_error: boolean }[];
+}
+
+/**
+ * Definitions for `client.messages.create({ tools })`. `defer` names tools to load on demand; also
+ * add Anthropic's tool-search tool to the list.
+ */
+export function anthropicTools(
+  tools: Iterable<Tool>,
+  options: { strict?: boolean; defer?: readonly string[] } = {},
+): AnthropicTool[] {
+  return [...tools].map((tool) => {
+    const { name, description, inputSchema } = tool.definition();
+    return {
+      name,
+      description,
+      input_schema: inputSchema,
+      ...(options.strict && { strict: true }),
+      ...(options.defer?.includes(name) && { defer_loading: true }),
+    };
+  });
+}
+
+/** Run the `tool_use` blocks of a Messages API response. */
+export async function runAnthropic(
+  session: Session,
+  message: { content: readonly object[]; stop_reason: string | null },
+): Promise<ToolTurn<AnthropicToolMessage> | undefined> {
+  const blocks = (message.content as any[]).filter((b) => b.type === "tool_use");
+  if (!blocks.length) return undefined;
+  if (message.stop_reason !== "tool_use") {
+    throw new IncompleteResponse(`stop_reason is ${message.stop_reason}`);
+  }
+  const calls = blocks.map((b) => ({ name: b.name, args: b.input, callId: b.id }));
+  // All results go back in one user message, which the API needs for parallel calls.
+  return turn(session, calls, (results) => [
+    {
+      role: "user",
+      content: results.map((r) => ({
+        type: "tool_result",
+        tool_use_id: r.callId,
+        content: r.toModelText(),
+        is_error: r.isError,
+      })),
+    },
+  ]);
+}
+
+// -- OpenAI Chat Completions (and compatible servers) ----------------------------------------
+
+export interface OpenAIChatTool {
+  type: "function";
+  function: { name: string; description: string; parameters: JsonSchema };
+}
+export interface OpenAIChatToolMessage {
+  role: "tool";
+  tool_call_id: string;
+  content: string;
+}
+
+/** Definitions for `client.chat.completions.create({ tools })`. */
+export function openaiChatTools(tools: Iterable<Tool>): OpenAIChatTool[] {
+  return [...tools].map((tool) => {
+    const { name, description, inputSchema } = tool.definition();
+    return { type: "function", function: { name, description, parameters: inputSchema } };
+  });
+}
+
+/** Run the tool calls in the first choice of a chat completion. */
+export async function runOpenAIChat(
+  session: Session,
+  completion: { choices: readonly object[] },
+): Promise<ToolTurn<OpenAIChatToolMessage> | undefined> {
+  const choice = completion.choices[0] as any;
+  const toolCalls: any[] = choice?.message?.tool_calls ?? [];
+  if (!toolCalls.length) return undefined;
+  // Some compatible servers report "stop" alongside complete tool calls.
+  if (!["tool_calls", "stop"].includes(choice.finish_reason)) {
+    throw new IncompleteResponse(`finish_reason is ${choice.finish_reason}`);
+  }
+  const calls = toolCalls.map((c) => ({
+    name: c.function?.name ?? "",
+    args: c.function?.arguments,
+    callId: c.id,
+  }));
+  return turn(session, calls, (results) =>
+    results.map((r) => ({ role: "tool", tool_call_id: r.callId, content: r.toModelText() })),
+  );
+}
+
+// -- OpenAI Responses API --------------------------------------------------------------------
+
+export interface OpenAIResponsesTool {
+  type: "function";
+  name: string;
+  description: string;
+  parameters: JsonSchema;
+  strict: false;
+}
+export interface OpenAIFunctionOutput {
+  type: "function_call_output";
+  call_id: string;
+  output: string;
+}
+
+/**
+ * Definitions for `client.responses.create({ tools })`. `strict` is off because strict mode has no
+ * optional parameters. The gateway validates.
+ */
+export function openaiResponsesTools(tools: Iterable<Tool>): OpenAIResponsesTool[] {
+  return [...tools].map((tool) => {
+    const { name, description, inputSchema } = tool.definition();
+    return { type: "function", name, description, parameters: inputSchema, strict: false };
+  });
+}
+
+/** Run the `function_call` items of a Responses API response. */
+export async function runOpenAIResponses(
+  session: Session,
+  response: { output: readonly object[]; status?: string | null },
+): Promise<ToolTurn<OpenAIFunctionOutput> | undefined> {
+  const items = (response.output as any[]).filter((i) => i.type === "function_call");
+  if (!items.length) return undefined;
+  if (response.status !== "completed") {
+    throw new IncompleteResponse(`status is ${response.status}`);
+  }
+  const calls = items.map((i) => ({ name: i.name, args: i.arguments, callId: i.call_id }));
+  return turn(session, calls, (results) =>
+    results.map((r) => ({
+      type: "function_call_output",
+      call_id: r.callId,
+      output: r.toModelText(),
+    })),
+  );
+}

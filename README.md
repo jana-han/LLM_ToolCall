@@ -1,14 +1,15 @@
 # LLM ToolCall
 
-![Terminal demo: the quickstart, where a refund waits for approval before it runs](docs/demo.gif)
+![Terminal demo: the quickstart, where a refund waits for approval before it runs](https://raw.githubusercontent.com/jana-han/LLM_ToolCall/main/docs/demo.gif)
 
 **Let the model propose a tool call. Let ordinary code decide whether it runs.**
 
 A wrong sentence can be corrected. A wrong refund, deletion or email has already happened. This
-Python library puts one controlled path between your agent and your systems, so permissions,
-validation, approvals, retries and audit live in code instead of in prompts.
+library puts one controlled path between your agent and your systems, so permissions, validation,
+approvals, retries and audit live in code instead of in prompts.
 
-It works with any model or agent framework. The core needs only `pydantic`.
+It works with any model or agent framework, in Python (the core needs only `pydantic`) and in
+[TypeScript](#typescript) (only `zod`).
 
 ```text
  model proposes          the gateway decides                                    your systems
@@ -22,11 +23,17 @@ It works with any model or agent framework. The core needs only `pydantic`.
 ## Install
 
 ```bash
+pip install llm-toolcall
+```
+
+Until the first release is on PyPI, install from source instead:
+
+```bash
 pip install "llm-toolcall @ git+https://github.com/jana-han/LLM_ToolCall"
 ```
 
-Needs Python 3.10 or later. Optional extras: `mcp` (Python 3.11+), `otel` for OpenTelemetry, and
-`schema` for tools defined by raw JSON Schema.
+Needs Python 3.10 or later. Optional extras: `postgres` for state shared by several hosts, `mcp`
+(Python 3.11+), `otel` for OpenTelemetry, and `schema` for tools defined by raw JSON Schema.
 
 ## Quick start
 
@@ -87,6 +94,25 @@ messages += turn.messages  # after appending the assistant message
 | MCP client, in any language | `serve_stdio(session)` | handled for you |
 | Anything else | `tool.definition()` | `session.call(name, arguments)` |
 
+## TypeScript
+
+The [`typescript`](https://github.com/jana-han/LLM_ToolCall/tree/main/typescript#readme) folder holds a native package with the same controls:
+
+```ts
+gateway.tool({
+  name: "refund_order",
+  description: "Refund an order to the customer.",
+  tier: RiskTier.IRREVERSIBLE,
+  owner: "payments",
+  scopes: ["refunds:write"],
+  input: z.object({ orderId: z.string(), amountPence: z.int().positive() }),
+  run: async ({ orderId, amountPence }, ctx) => payments.refund(orderId, amountPence, ctx.idempotencyKey),
+});
+```
+
+Services in both languages can share one PostgreSQL database, so one approval screen serves both.
+Other languages can use governed tools through MCP.
+
 ## What you get
 
 | Concern | What the gateway does |
@@ -108,8 +134,8 @@ tier do not run.
 
 The defaults suit a first try. For real writes, change these:
 
-- [ ] `store=SqliteStore("state.db")`, or your own `Store` when you run on several hosts. The
-      default store is in memory, so a restart forgets approvals and finished writes.
+- [ ] `store=SqliteStore("state.db")` on one host, or `PostgresStore(url)` on several. The default
+      store is in memory, so a restart forgets approvals and finished writes.
 - [ ] `audit=JsonlAudit("audit.jsonl", key=...)` or your own sink. The default writes to Python
       logging at INFO, which most setups hide.
 - [ ] `digest_key=...`, a stable secret.
@@ -123,11 +149,11 @@ The defaults suit a first try. For real writes, change these:
 A permitted call can still be the wrong call, and an allowed channel can still leak data. The
 gateway limits what a misled model can do; it does not stop a model being misled. It also cannot
 control code that calls your functions or systems directly. See the
-[security model](docs/security.md).
+[security model](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/security.md).
 
 ## Learn more
 
-- [Guide](docs/guide.md): tools, policy, approvals, failures, sagas, MCP, evaluation, CLI
-- [Security model](docs/security.md): what is enforced, and what is left to you
-- [Examples](examples): `quickstart.py` and `release_gate.py` run offline
-- [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Apache 2.0 licence](LICENSE)
+- [Guide](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/guide.md): tools, policy, approvals, failures, sagas, MCP, evaluation, CLI
+- [Security model](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/security.md): what is enforced, and what is left to you
+- [Examples](https://github.com/jana-han/LLM_ToolCall/tree/main/examples): `quickstart.py` and `release_gate.py` run offline
+- [Contributing](https://github.com/jana-han/LLM_ToolCall/blob/main/CONTRIBUTING.md) · [Changelog](https://github.com/jana-han/LLM_ToolCall/blob/main/CHANGELOG.md) · [Apache 2.0 licence](https://github.com/jana-han/LLM_ToolCall/blob/main/LICENSE)

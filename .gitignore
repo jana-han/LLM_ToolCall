@@ -9,3 +9,6 @@ build/
 *.db-*
 *.jsonl
 .env
+node_modules/
+typescript/LICENSE
+typescript/NOTICE
