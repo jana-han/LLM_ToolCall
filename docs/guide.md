@@ -1,0 +1,229 @@
+# Guide
+
+- [Define a tool](#define-a-tool)
+- [Results](#results)
+- [Policy](#policy)
+- [Approvals](#approvals)
+- [Failures and retries](#failures-and-retries)
+- [Limits](#limits)
+- [Delegated tokens](#delegated-tokens)
+- [Multi-step work](#multi-step-work)
+- [MCP](#mcp)
+- [Load tools on demand](#load-tools-on-demand)
+- [Test and evaluate](#test-and-evaluate)
+- [Command line](#command-line)
+
+## Define a tool
+
+Design tools around business tasks rather than existing endpoints. One `schedule_event` beats
+separate calls to list and create.
+
+```python
+@gateway.tool(
+    tier=RiskTier.REVERSIBLE_WRITE,
+    owner="support",
+    scopes={"tickets:write"},
+)
+async def create_ticket(
+    subject: Annotated[str, Field(max_length=200, description="One-line summary")],
+    ctx: ToolContext,
+) -> dict[str, str]:
+    """Open a support ticket for the current user."""
+```
+
+- The schema comes from the type hints. Descriptions come from `Field` or a Google-style `Args:`
+  section.
+- Validation is strict: `"5"` is not accepted for an `int`, and unknown fields are rejected.
+- A `ToolContext` parameter receives the user, agent, idempotency key and token. The model never
+  sees it.
+- `Annotated[str, Sensitive()]` hides an argument from the audit log. Approvers still see it.
+- Functions may be sync or async. Sync ones run in a thread, which Python cannot stop: after a
+  timeout the thread runs on, so also set a timeout in your HTTP or database client.
+
+| Tier | Use for | Default |
+| --- | --- | --- |
+| `READ` | Non-sensitive reads | Runs |
+| `SENSITIVE_READ` | Personal or confidential data | Runs, needs scopes |
+| `REVERSIBLE_WRITE` | Creating a ticket, drafting an email | Runs, needs scopes |
+| `IRREVERSIBLE` | Refunds, deletions, sending externally | Waits for approval, needs scopes |
+
+Other options are the fields of [`Tool`](../src/llm_toolcall/tool.py). Hooks such as `preview` and
+`check_status` take `(args, ctx)`; `cost` and `checks` take `(args)`; `compensate` takes
+`(args, result)`.
+
+For a tool you only have a JSON Schema for, use `gateway.register(Tool.from_schema(...))`.
+
+## Results
+
+`session.call` returns a `ToolResult` for every expected failure and does not raise.
+`result.to_model_text()` is what the model should see.
+
+| Status | Meaning |
+| --- | --- |
+| `ok` | It ran, or was replayed from an earlier identical write (`replayed`) |
+| `error` | It failed and nothing was changed. `fix` says what to do, `retryable` whether to retry |
+| `denied` | A control refused it |
+| `approval_required` | It waits for a person; see `approval_id` |
+| `dry_run` | Policy allows only a preview |
+| `unknown` | A write may or may not have happened; a person must check |
+
+## Policy
+
+```python
+def no_refunds_at_night(request: PolicyRequest) -> Decision | None:
+    if request.tool.name == "refund_order" and is_night():
+        return Decision(Control.DENY, "refunds are closed at night")
+    return None
+
+
+Gateway(
+    policy=Policy(
+        controls={RiskTier.SENSITIVE_READ: Control.APPROVE},
+        rules=[no_refunds_at_night],
+    )
+)
+```
+
+The strictest answer wins: `AUTO < APPROVE < DRY_RUN < DENY`. A rule cannot relax a tier, and a rule
+that raises denies the call. To relax a tier, change `controls`.
+
+## Approvals
+
+```python
+result = await session.call("refund_order", {...})  # approval_required
+for request in await gateway.pending_approvals(tenant):  # show request.preview and .arguments
+    ...
+await gateway.approve(result.approval_id, approver)  # or gateway.reject(...)
+result = await session.resume(result.approval_id)
+```
+
+`approver` is a `Principal` from your own login system. Never let the model, or anything it can
+call, reach `approve`. To resume in another process, use a shared store and open the session with the
+same user, agent and `task_id`.
+
+An approval is used up when execution starts. If the tool then fails, the next attempt needs a new
+one.
+
+## Failures and retries
+
+What your function raises tells the gateway what happened:
+
+| Raise | Meaning | A write is then |
+| --- | --- | --- |
+| `TransientError` | Nothing applied, try again | Retried with the same key |
+| `ToolError` | Nothing applied, tell the model why | Free to be called again |
+| `OutcomeUnknown`, a timeout, or anything else | It may have been applied | Checked with `check_status` |
+
+`check_status` asks the target system, normally by idempotency key. It returns `Applied(result)`,
+`NotApplied`, or `None` when it cannot tell:
+
+```python
+async def refund_status(args, ctx):
+    refund = await payments.find(ctx.idempotency_key)
+    return Applied(refund) if refund else NotApplied
+```
+
+Without an answer the call is held as `unknown` until someone settles it with
+`gateway.resolve_unknown(result.idempotency_key, applied=..., operator=...)`.
+
+A request can still be in flight when you check it. Passing the key to the target system closes that
+gap, because the late request and any new one then count as the same write.
+
+Identical writes run once per task. For a tool that should repeat, such as adding a log line, set
+`repeatable=True`; each provider call ID then counts as a new write.
+
+## Limits
+
+```python
+gateway.session(user, agent, budget=Budget(max_calls=30, max_seconds=600, max_spend=100))
+
+@gateway.tool(..., rate_limit=RateLimit(10, per_seconds=60),
+              cost=lambda a: a["amount"], max_cost_per_call=50, spend_limit=SpendLimit(500))
+```
+
+Budgets belong to one `Session` object. Rate and spend limits are per user and tool, and live in the
+store. By default a session stops after 50 calls, 15 minutes, or 3 identical calls.
+
+## Delegated tokens
+
+Set `audience` on a tool and give the gateway a `token_provider` that exchanges the user's identity
+for a token. The gateway refuses tokens for another audience or that live longer than 15 minutes
+(`Policy.max_token_ttl_s`). The tool reads `ctx.token.value`.
+
+## Multi-step work
+
+```python
+async with Saga(gateway.session(user, agent, task_id="trip-42")) as saga:
+    hotel = await saga.call("book_hotel", {"city": "Oslo"})
+    await saga.call("book_flight", {"city": "Oslo"})
+```
+
+- If a step fails, finished writes are undone in reverse using each tool's `compensate` hook.
+  `SagaFailed.unresolved` lists what a person still needs to look at.
+- If a step needs approval, `SagaPaused` is raised and nothing is undone. Approve it, then run the
+  same code with the same `task_id`; finished steps are replayed.
+- After a crash, do the same. This needs a durable store.
+- After a failure that was undone, start again with a **new** `task_id`.
+
+## MCP
+
+Put a third-party server behind the gateway. Only listed tools are imported, and you set the risk
+tier, since the server's own annotations are not trusted:
+
+```python
+from mcp import Client
+from llm_toolcall.mcp import MCPToolPolicy, import_mcp_tools
+
+async with Client("https://mcp.example.com/mcp") as client:
+    await import_mcp_tools(
+        client,
+        gateway,
+        server="tracker",
+        owner="it",
+        allow={
+            "read_issue": MCPToolPolicy(RiskTier.READ),
+            "close_issue": MCPToolPolicy(RiskTier.REVERSIBLE_WRITE, {"issues:write"}),
+        },
+    )
+```
+
+Their output counts as untrusted, so later writes in that session need approval.
+
+To use governed tools from another language, serve them over MCP. See
+[`examples/mcp_server.py`](../examples/mcp_server.py).
+
+## Load tools on demand
+
+Definitions use up context. `llm-toolcall inspect` estimates how much. Above roughly 10,000 tokens,
+offer fewer tools: `session.search_tools("refund an order")` finds permitted tools by keyword, and
+`anthropic_tools(tools, defer={...})` marks tools for Anthropic's own tool search.
+
+## Test and evaluate
+
+One successful run does not show reliability. Run each scenario several times from a fresh state and
+judge what changed in the system:
+
+```python
+from llm_toolcall.testing import Fault, FaultPlan, ReleaseGate, Scenario, Trial, evaluate
+
+gateway = Gateway(middleware=FaultPlan({"create_ticket": [Fault.TIMEOUT_AFTER]}))
+report = await evaluate([Scenario("late delivery", run)], k=8)
+problems = report.problems(ReleaseGate(min_pass_k=0.9))
+```
+
+`pass_k` is the share of scenarios that passed all `k` trials. Forbidden actions, successful
+injections and duplicate writes always fail the gate. Re-run it when the model, prompt, tools or
+policy change. See [`examples/release_gate.py`](../examples/release_gate.py).
+
+## Command line
+
+```bash
+llm-toolcall inspect app.tools:gateway       # tools, tiers, owners, context cost
+llm-toolcall lint app.tools:gateway          # advice on tool design
+llm-toolcall lock app.tools:gateway          # write tools.lock.json
+llm-toolcall check app.tools:gateway         # exit 1 if a tool changed
+llm-toolcall serve app.tools:session         # serve over MCP stdio
+llm-toolcall verify-audit audit.jsonl --key-env AUDIT_KEY
+```
+
+These commands import your module, so run them only on code you trust.

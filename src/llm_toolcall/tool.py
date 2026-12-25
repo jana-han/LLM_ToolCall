@@ -1,0 +1,383 @@
+"""Tool definitions: schema generation, strict validation and risk metadata."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any, get_args, get_type_hints
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, create_model
+from pydantic.fields import FieldInfo
+
+from .errors import ConfigurationError, ToolError
+from .types import RiskTier, ToolContext, canonical_json, digest
+
+Args = dict[str, Any]
+MaybeAwaitable = Any  # a value, or an awaitable of one
+_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+
+class Sensitive:
+    """Mark a parameter so audit records redact it: ``Annotated[str, Sensitive()]``."""
+
+
+@dataclass(frozen=True)
+class Applied:
+    """Returned by ``check_status`` when the write did take effect."""
+
+    result: Any = None
+
+
+class NotApplied:
+    """Returned by ``check_status`` when the write definitely did not take effect."""
+
+
+@dataclass(frozen=True)
+class RateLimit:
+    """At most ``calls`` per user and tool within ``per_seconds``."""
+
+    calls: int
+    per_seconds: float = 60
+
+
+@dataclass(frozen=True)
+class SpendLimit:
+    """At most ``amount`` per user and tool within ``per_seconds``."""
+
+    amount: Decimal | int | str
+    per_seconds: float = 86_400
+
+
+@dataclass(frozen=True)
+class Validated:
+    canonical: Args  # exact JSON form: hashed, approved and audited
+    values: Args  # typed Python values: passed to the tool
+
+
+@dataclass
+class Tool:
+    """A registered capability. Usually built with ``@gateway.tool``."""
+
+    name: str
+    description: str
+    tier: RiskTier
+    owner: str
+    input_schema: dict[str, Any]
+    validate: Callable[[Args], Validated]
+    invoke: Callable[[Args, ToolContext], MaybeAwaitable]
+    is_async: bool = True
+    version: str = "1"
+    scopes: frozenset[str] = frozenset()
+    # Business rules on arguments: return a message to reject, or None to accept.
+    checks: Sequence[Callable[[Args], str | None]] = ()
+    timeout_s: float = 30
+    retries: int = 2
+    untrusted_output: bool = False
+    # A write with identical arguments runs once per task unless this is True.
+    repeatable: bool = False
+    # Hooks. Each may be sync or async, and gets typed arguments and the context.
+    preview: Callable[[Args, ToolContext], MaybeAwaitable] | None = None
+    check_status: Callable[[Args, ToolContext], MaybeAwaitable] | None = None
+    # (arguments, result) -> (tool name, arguments) that undoes the call.
+    compensate: Callable[[Args, Any], tuple[str, Args]] | None = None
+    cost: Callable[[Args], Decimal | int | str] | None = None
+    max_cost_per_call: Decimal | int | str | None = None
+    rate_limit: RateLimit | None = None
+    spend_limit: SpendLimit | None = None
+    approver_scopes: frozenset[str] = frozenset()
+    audience: str | None = None
+    egress: frozenset[str] = frozenset()
+    sensitive: frozenset[str] = frozenset()
+    fingerprint: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.tier = RiskTier(self.tier)
+        for name in ("scopes", "approver_scopes", "egress", "sensitive"):
+            value = getattr(self, name)
+            if isinstance(value, str):
+                raise ConfigurationError(f"{self.name}: {name} must be a collection, not a string")
+            setattr(self, name, frozenset(value))
+        if not _NAME.match(self.name):
+            raise ConfigurationError(
+                f"Tool name {self.name!r} must be 1-64 letters, digits, '_' or '-'"
+            )
+        if not self.description.strip():
+            raise ConfigurationError(f"{self.name}: a description is required")
+        if not self.owner.strip():
+            raise ConfigurationError(f"{self.name}: a named owner is required")
+        if self.tier > RiskTier.READ and not self.scopes:
+            raise ConfigurationError(f"{self.name}: tier {self.tier.name} tools need scopes")
+        if (self.max_cost_per_call is not None or self.spend_limit) and self.cost is None:
+            raise ConfigurationError(f"{self.name}: spend controls need a cost function")
+        if self.timeout_s <= 0 or self.retries < 0:
+            raise ConfigurationError(f"{self.name}: timeout must be positive, retries >= 0")
+        # Everything a reviewer approved about this tool. A change needs a new review.
+        self.fingerprint = digest(
+            {
+                "name": self.name,
+                "version": self.version,
+                "description": self.description,
+                "schema": self.input_schema,
+                "tier": int(self.tier),
+                "scopes": sorted(self.scopes),
+                "audience": self.audience,
+                "egress": sorted(self.egress),
+            }
+        )
+
+    def definition(self) -> dict[str, Any]:
+        """Provider-neutral definition: name, description and JSON Schema."""
+        return {
+            "name": self.name,
+            "description": self.description,
+            "input_schema": json.loads(json.dumps(self.input_schema)),
+        }
+
+    @classmethod
+    def from_function(
+        cls,
+        fn: Callable[..., Any],
+        *,
+        tier: RiskTier,
+        owner: str,
+        name: str | None = None,
+        description: str | None = None,
+        **options: Any,
+    ) -> Tool:
+        """Build a tool from a typed function and its docstring."""
+        tool_name = name or fn.__name__
+        doc, param_docs = _parse_docstring(inspect.getdoc(fn) or "")
+        model, names, ctx_param, sensitive = _build_model(fn, tool_name, param_docs)
+
+        def invoke(values: Args, ctx: ToolContext) -> MaybeAwaitable:
+            extra = {ctx_param: ctx} if ctx_param else {}
+            return fn(**values, **extra)
+
+        schema = _strip_titles(model.model_json_schema(by_alias=True))
+        schema.setdefault("properties", {})
+        return cls(
+            name=tool_name,
+            description=description or doc,
+            tier=tier,
+            owner=owner,
+            input_schema=schema,
+            validate=_model_validator(tool_name, model, names),
+            invoke=invoke,
+            is_async=inspect.iscoroutinefunction(fn),
+            sensitive=frozenset(options.pop("sensitive", ())) | sensitive,
+            **options,
+        )
+
+    @classmethod
+    def from_schema(
+        cls,
+        handler: Callable[[Args, ToolContext], MaybeAwaitable],
+        *,
+        name: str,
+        description: str,
+        input_schema: Mapping[str, Any],
+        tier: RiskTier,
+        owner: str,
+        **options: Any,
+    ) -> Tool:
+        """Build a tool from a raw JSON Schema. Needs the ``schema`` extra."""
+        schema = json.loads(json.dumps(input_schema))
+        return cls(
+            name=name,
+            description=description,
+            tier=tier,
+            owner=owner,
+            input_schema=schema,
+            validate=_schema_validator(name, schema),
+            invoke=handler,
+            is_async=inspect.iscoroutinefunction(handler),
+            **options,
+        )
+
+
+def _invalid(problems: Iterable[str]) -> ToolError:
+    return ToolError(
+        "Invalid arguments: " + "; ".join(problems),
+        fix="Correct the listed fields and call again.",
+        code="invalid_arguments",
+    )
+
+
+def _build_model(
+    fn: Callable[..., Any], tool_name: str, docs: dict[str, str]
+) -> tuple[type[BaseModel], dict[str, str], str | None, frozenset[str]]:
+    hints = get_type_hints(fn, include_extras=True)
+    fields: dict[str, Any] = {}
+    names: dict[str, str] = {}
+    sensitive: set[str] = set()
+    ctx_param: str | None = None
+    for i, param in enumerate(inspect.signature(fn).parameters.values()):
+        where = f"{tool_name}.{param.name}"
+        if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD, param.POSITIONAL_ONLY):
+            raise ConfigurationError(f"{where}: only named parameters are supported")
+        hint = hints.get(param.name)
+        if hint is ToolContext:
+            ctx_param = param.name
+            continue
+        if hint is None:
+            raise ConfigurationError(f"{where}: add a type annotation")
+        if isinstance(param.default, FieldInfo):
+            raise ConfigurationError(f"{where}: put Field(...) inside Annotated[...]")
+        meta = getattr(hint, "__metadata__", ())
+        if _marked_sensitive(hint):
+            sensitive.add(param.name)
+        extra: dict[str, Any] = {"alias": param.name}
+        described = any(isinstance(m, FieldInfo) and m.description for m in meta)
+        if not described and param.name in docs:
+            extra["description"] = docs[param.name]
+        if param.default is not param.empty:
+            try:
+                TypeAdapter(hint).validate_python(param.default, strict=True)
+            except ValidationError as exc:
+                raise ConfigurationError(f"{where}: default does not match its type") from exc
+            extra["default"] = param.default
+        # Neutral attribute names, so a parameter called "schema" or "copy" cannot clash.
+        attr = f"arg{i}"
+        names[attr] = param.name
+        fields[attr] = (hint, Field(**extra))
+    config = ConfigDict(extra="forbid", strict=True)
+    return (
+        create_model(tool_name, __config__=config, **fields),
+        names,
+        ctx_param,
+        frozenset(sensitive),
+    )
+
+
+def _marked_sensitive(hint: Any) -> bool:
+    """Look inside unions and containers too: ``Annotated[str, Sensitive()] | None``."""
+    parts = (*getattr(hint, "__metadata__", ()), *get_args(hint))
+    return any(isinstance(p, Sensitive) or p is Sensitive or _marked_sensitive(p) for p in parts)
+
+
+def _model_validator(
+    tool_name: str, model: type[BaseModel], names: dict[str, str]
+) -> Callable[[Args], Validated]:
+    def validate(raw: Args) -> Validated:
+        try:
+            parsed = model.model_validate_json(canonical_json(raw))
+        except ValidationError as exc:
+            raise _invalid(
+                f"{'.'.join(map(str, e['loc'])) or 'arguments'}: {e['msg']}"
+                for e in exc.errors(include_input=False, include_url=False)
+            ) from None
+        except (ValueError, TypeError, RecursionError):
+            raise _invalid(["not valid JSON"]) from None
+        # Approvals bind to the JSON form, so it must describe exactly what will run.
+        canonical = parsed.model_dump(mode="json", by_alias=True)
+        try:
+            faithful = model.model_validate_json(canonical_json(canonical)) == parsed
+        except (ValidationError, ValueError):
+            faithful = False
+        if not faithful:
+            raise ConfigurationError(
+                f"{tool_name}: an argument type does not survive a JSON round trip. "
+                "For secrets use Annotated[str, Sensitive()] instead of SecretStr."
+            )
+        return Validated(canonical, {n: getattr(parsed, a) for a, n in names.items()})
+
+    return validate
+
+
+def _schema_validator(name: str, schema: dict[str, Any]) -> Callable[[Args], Validated]:
+    try:
+        from jsonschema import Draft202012Validator
+        from jsonschema.exceptions import SchemaError
+        from referencing import Registry
+    except ImportError as exc:  # pragma: no cover
+        raise ImportError('Raw JSON Schema tools need: pip install "llm-toolcall[schema]"') from exc
+    if schema.get("type") != "object":
+        raise ConfigurationError(f"{name}: the input schema must be an object")
+    if any(not ref.startswith("#") for ref in _refs(schema)):
+        raise ConfigurationError(f"{name}: external $ref is not allowed")
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError as exc:
+        raise ConfigurationError(f"{name}: invalid schema: {exc.message}") from None
+    # An empty registry means a reference can never trigger a network fetch.
+    validator = Draft202012Validator(schema, registry=Registry())
+
+    def validate(raw: Args) -> Validated:
+        try:
+            clean: Args = json.loads(canonical_json(raw))
+            errors = sorted(validator.iter_errors(clean), key=lambda e: str(e.path))
+        except Exception:
+            raise _invalid(["could not be validated"]) from None
+        if errors:
+            # Name the rule, not the value: jsonschema messages echo the input.
+            raise _invalid(
+                f"{'.'.join(map(str, e.path)) or 'arguments'}: must satisfy "
+                f"{e.validator}={json.dumps(e.validator_value)[:200]}"
+                for e in errors[:10]
+            )
+        return Validated(clean, json.loads(json.dumps(clean)))
+
+    return validate
+
+
+def _refs(node: Any) -> Iterable[str]:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in ("$ref", "$dynamicRef") and isinstance(value, str):
+                yield value
+            yield from _refs(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _refs(item)
+
+
+def _strip_titles(schema: Any) -> Any:
+    """Drop pydantic's generated titles, which cost context and add nothing."""
+    if isinstance(schema, list):
+        return [_strip_titles(s) for s in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {}
+    for key, value in schema.items():
+        if key == "title" and isinstance(value, str):
+            continue
+        if key in ("properties", "$defs") and isinstance(value, dict):
+            out[key] = {k: _strip_titles(v) for k, v in value.items()}
+        elif key in ("default", "enum", "const", "examples"):
+            out[key] = value
+        else:
+            out[key] = _strip_titles(value)
+    return out
+
+
+def _parse_docstring(doc: str) -> tuple[str, dict[str, str]]:
+    """Split a Google-style docstring into its description and parameter descriptions."""
+    match = re.search(r"^(Args|Arguments|Parameters):\s*$", doc, re.M)
+    if not match:
+        return re.split(r"^(?:Returns|Raises|Yields|Examples?):\s*$", doc, flags=re.M)[
+            0
+        ].strip(), {}
+    params: dict[str, str] = {}
+    current = ""
+    base: int | None = None
+    for line in doc[match.end() :].splitlines():
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            break
+        base = indent if base is None else base
+        item = re.match(r"\s+\*{0,2}(\w+)\s*(?:\([^)]*\))?:\s*(.*)", line)
+        if item and indent == base:
+            current = item[1]
+            params[current] = item[2].strip()
+        elif current:
+            params[current] = f"{params[current]} {line.strip()}".strip()
+    return doc[: match.start()].strip(), params
+
+
+__all__ = ["Applied", "NotApplied", "RateLimit", "Sensitive", "SpendLimit", "Tool", "Validated"]

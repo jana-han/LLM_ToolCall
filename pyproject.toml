@@ -1,0 +1,76 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "llm-toolcall"
+dynamic = ["version"]
+description = "Governed tool calling for LLM agents: the model proposes a call, a deterministic layer decides whether and how it runs."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["llm", "agents", "tool-calling", "function-calling", "mcp", "guardrails", "governance"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Libraries",
+  "Typing :: Typed",
+]
+dependencies = ["pydantic>=2.7"]
+
+[project.optional-dependencies]
+schema = ["jsonschema>=4.18", "referencing>=0.28"]
+mcp = ["llm-toolcall[schema]", "mcp>=2.0; python_version >= '3.11'"]
+otel = ["opentelemetry-api>=1.20"]
+
+[dependency-groups]
+dev = [
+  "mypy>=1.11",
+  "opentelemetry-sdk>=1.20",
+  "pytest>=8.4",
+  "pytest-asyncio>=1.0",
+  "pytest-cov>=5",
+  "ruff>=0.8",
+  "types-jsonschema",
+]
+
+[project.scripts]
+llm-toolcall = "llm_toolcall.cli:main"
+
+[project.urls]
+Repository = "https://github.com/jana-han/LLM_ToolCall"
+Issues = "https://github.com/jana-han/LLM_ToolCall/issues"
+
+[tool.hatch.version]
+path = "src/llm_toolcall/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/llm_toolcall"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+filterwarnings = ["error"]
+
+[tool.mypy]
+strict = true
+files = ["src", "examples"]
+mypy_path = "examples"
+
+[[tool.mypy.overrides]]
+module = ["anthropic.*", "openai.*"]
+ignore_missing_imports = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC", "RUF"]
+ignore = ["S101", "S311", "ASYNC109", "B905", "UP042"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
