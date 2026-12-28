@@ -1,8 +1,17 @@
 /** Fault injection and repeated-trial evaluation, for tests and release gates. */
-import { ToolError, TransientError } from "./errors.ts";
-import type { Middleware, ProposedCall } from "./gateway.ts";
-import type { Tool } from "./tool.ts";
-import { canonicalJson, type JsonObject, RiskTier } from "./types.ts";
+import { MemoryAudit } from "./audit.ts";
+import { ConfigurationError, ToolError, TransientError } from "./errors.ts";
+import { Gateway, type Middleware, type ProposedCall } from "./gateway.ts";
+import { Control } from "./policy.ts";
+import { Tool } from "./tool.ts";
+import {
+  canonicalJson,
+  isWrite,
+  type JsonObject,
+  newId,
+  type Principal,
+  RiskTier,
+} from "./types.ts";
 
 export type Fault =
   | "none"
@@ -48,6 +57,110 @@ export function faultPlan(faults: Readonly<Record<string, readonly Fault[]>>): {
     return result;
   };
   return { middleware, executions };
+}
+
+/**
+ * Check that a write of yours survives a lost request, a lost reply and a crash.
+ *
+ * **This makes the change several times without approval, so use a test system.** `count` returns how
+ * many changes the target system holds. An empty array means the tool is safe.
+ */
+export async function checkWrite(
+  gateway: Gateway,
+  name: string,
+  args: JsonObject,
+  options: {
+    count: () => number | Promise<number>;
+    /** Runs before each part, if the same change cannot be made more than once. */
+    reset?: () => unknown;
+    /** The user to act as, if your tool needs a real one. */
+    principal?: Principal;
+    /** Set to false if the target system cannot recognise a repeated key. */
+    deduplicates?: boolean;
+  },
+): Promise<string[]> {
+  const found = gateway.registry.get(name);
+  if (!found || !isWrite(found.tier)) {
+    throw new ConfigurationError(`${name} is not a registered write`);
+  }
+  const { settings, inputSchema, validate, run } = found;
+  const tool = new Tool({ ...settings, requires: [] }, inputSchema, validate, run);
+  const { count, reset, principal = { id: "check-write", scopes: tool.scopes } } = options;
+  const { tokenProvider, digestKey } = gateway;
+
+  const prepare = async () => {
+    await reset?.();
+    return { taskId: newId("check"), before: await count() };
+  };
+  /** A process with an empty store: it knows nothing of earlier calls. */
+  const session = (taskId: string, ...faults: Fault[]) => {
+    const fresh = new Gateway({
+      policy: { controls: { [RiskTier.IRREVERSIBLE]: Control.AUTO } },
+      audit: new MemoryAudit(),
+      middleware: faultPlan({ [name]: faults }).middleware,
+      ...(tokenProvider && { tokenProvider }),
+      ...(digestKey !== undefined && { digestKey }),
+    });
+    fresh.register(tool);
+    const agent = { id: "check-write", scopes: tool.scopes };
+    return fresh.session({ principal, agent, taskId });
+  };
+
+  const normal = await prepare();
+  const first = await session(normal.taskId).call(name, args, { callId: "1" });
+  const once = (await count()) - normal.before;
+  if (!first.ok) return [`Normal call: failed with ${first.code}. ${first.message}`];
+  if (once !== 1) {
+    return [`Normal call: count went up by ${once}, not 1. It must read the target system.`];
+  }
+
+  const problems: string[] = [];
+  if (options.deduplicates ?? true) {
+    // The process died before it could record the write, so the same call is sent again.
+    await session(normal.taskId).call(name, args, { callId: "1" });
+    const made = (await count()) - normal.before;
+    if (made !== 1) {
+      problems.push(
+        `Same key sent twice: applied ${made} times. ` +
+          "Pass ctx.idempotencyKey to the target system.",
+      );
+    }
+  }
+  if (!settings.checkStatus) {
+    problems.push(
+      "Lost reply: a person must find out what happened. Add checkStatus, which looks the change " +
+        "up by ctx.idempotencyKey.",
+    );
+    return problems;
+  }
+
+  const reply = await prepare();
+  const lost = await session(reply.taskId, "timeout_after").call(name, args);
+  if (lost.status === "unknown") {
+    problems.push("Lost reply: checkStatus gave no answer. It may have thrown an error.");
+  } else if (!lost.ok) {
+    problems.push(
+      "Lost reply: checkStatus did not find a change that was made, so a retry could make it again.",
+    );
+  }
+
+  const request = await prepare();
+  const current = session(request.taskId, "timeout_before");
+  const never = await current.call(name, args);
+  if (never.status === "unknown") {
+    problems.push("Lost request: checkStatus gave no answer. It may have thrown an error.");
+  } else if (never.ok) {
+    problems.push(
+      "Lost request: checkStatus reported a change that was not made. Look it up by " +
+        "ctx.idempotencyKey, not by the arguments.",
+    );
+  } else {
+    const retry = await current.call(name, args);
+    if (!retry.ok || (await count()) - request.before !== 1) {
+      problems.push(`Lost request: the retry did not work (${retry.code || "no change"}).`);
+    }
+  }
+  return problems;
 }
 
 /** One run, judged by the state it left behind rather than by what the agent said. */

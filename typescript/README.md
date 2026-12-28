@@ -78,7 +78,7 @@ For anything else use `tool.definition()` and `session.call(name, args)`.
 | `llm-toolcall/postgres` | `PostgresStore`, for several hosts | `pg` |
 | `llm-toolcall/schema` | `defineRawTool`, for a raw JSON Schema | `ajv` |
 | `llm-toolcall/mcp` | `importMcpTools`, `createMcpServer`, `serveStdio` | `ajv`, `@modelcontextprotocol/server`, and `/client` to import |
-| `llm-toolcall/testing` | `faultPlan`, `evaluate`, `evaluateSelection` | |
+| `llm-toolcall/testing` | `checkWrite`, `faultPlan`, `evaluate`, `evaluateSelection` | |
 
 ## Tell the gateway what happened
 
@@ -106,6 +106,7 @@ missing, so a test can check that it is empty:
 - `digestKey`, a stable secret shared by every host.
 - `checkStatus` on every write, and `approverScopes` on irreversible tools. Without them, anyone in
   the tenant can approve.
+- `checkWrite` from `llm-toolcall/testing` in your tests, to see that `checkStatus` works.
 - `pins`: commit the output of `gateway.registry.lock()` and pass it back.
 - Network egress limits outside the process.
 
