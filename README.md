@@ -47,6 +47,7 @@ tools = session.functions()
 | PydanticAI | `Agent(model, tools=tools)` |
 | LangChain and LangGraph | `create_agent(model, tools)` |
 | OpenAI Agents SDK | `Agent(name="desk", tools=[function_tool(t) for t in tools])` |
+| Vercel AI SDK (TypeScript, from 0.3.0) | `generateText({ model, tools: aiSdkTools(session), prompt })` |
 
 Refunds now wait for a person, run once per job even after a crash, and are written to a hash-chained
 log. Once the agent has read an email, its reversible writes need a person too. Pass
@@ -194,6 +195,8 @@ any of the first six below is missing, so you can use it in CI:
       logging at INFO, which most setups hide.
 - [ ] `digest_key=...`, a stable secret.
 - [ ] `check_status` on every write, and pass `ctx.idempotency_key` to the target system.
+      [`check_write`](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/guide.md#test-your-own-writes)
+      tests that both work.
 - [ ] `approver_scopes` on irreversible tools. Without them, anyone in the tenant can approve.
 - [ ] `llm-toolcall lock app:gateway` committed, passed as `pins`, and `check` run in CI.
 - [ ] Network egress limits outside the process.

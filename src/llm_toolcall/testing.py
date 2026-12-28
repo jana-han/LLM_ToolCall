@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import math
 import time
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
-from .errors import ToolError, TransientError
-from .gateway import Invoker
+from .audit import MemoryAudit
+from .errors import ConfigurationError, ToolError, TransientError
+from .gateway import Gateway, Invoker
+from .policy import Control, Policy
 from .tool import Args, Tool
-from .types import ToolContext, canonical_json
+from .types import Agent, Principal, RiskTier, Status, ToolContext, canonical_json, new_id
 
 
 class Fault(str, Enum):
@@ -51,6 +54,104 @@ class FaultPlan:
         if fault is Fault.TIMEOUT_AFTER:
             raise asyncio.TimeoutError
         return result
+
+
+async def check_write(
+    gateway: Gateway,
+    name: str,
+    arguments: Args,
+    count: Callable[[], int | Awaitable[int]],
+    *,
+    reset: Callable[[], Any] | None = None,
+    principal: Principal | None = None,
+    deduplicates: bool = True,
+) -> list[str]:
+    """Check that a write of yours survives a lost request, a lost reply and a crash.
+
+    **This makes the change several times without approval, so use a test system.** ``count``
+    returns how many changes the target system holds. An empty list means the tool is safe.
+
+    Args:
+        reset: Runs before each part, if the same change cannot be made more than once.
+        principal: The user to act as, if your tool needs a real one.
+        deduplicates: Set to False if the target system cannot recognise a repeated key.
+    """
+    tool = gateway.registry.get(name)
+    if tool is None or not tool.tier.is_write:
+        raise ConfigurationError(f"{name} is not a registered write")
+    tool = replace(tool, requires=())
+    user = principal or Principal("check-write", tool.scopes)
+
+    async def amount() -> int:
+        found = count()
+        return await found if inspect.isawaitable(found) else found
+
+    async def prepare() -> tuple[str, int]:
+        if reset and inspect.isawaitable(done := reset()):
+            await done
+        return new_id("check"), await amount()
+
+    def session(task_id: str, *faults: Fault) -> Any:
+        """A process with an empty store: it knows nothing of earlier calls."""
+        fresh = Gateway(
+            policy=Policy(controls={RiskTier.IRREVERSIBLE: Control.AUTO}),
+            audit=MemoryAudit(),
+            token_provider=gateway.token_provider,
+            digest_key=gateway.digest_key,
+            middleware=FaultPlan({name: faults}),
+        )
+        fresh.register(tool)
+        return fresh.session(user, Agent("check-write", tool.scopes), task_id=task_id)
+
+    task, before = await prepare()
+    result = await session(task).call(name, arguments, call_id="1")
+    made = await amount() - before
+    if not result.ok:
+        return [f"Normal call: failed with {result.code}. {result.message}"]
+    if made != 1:
+        return [f"Normal call: count went up by {made}, not 1. It must read the target system."]
+
+    problems = []
+    if deduplicates:
+        # The process died before it could record the write, so the same call is sent again.
+        await session(task).call(name, arguments, call_id="1")
+        if (made := await amount() - before) != 1:
+            problems.append(
+                f"Same key sent twice: applied {made} times. "
+                "Pass ctx.idempotency_key to the target system."
+            )
+    if tool.check_status is None:
+        problems.append(
+            "Lost reply: a person must find out what happened. Add check_status, which looks the "
+            "change up by ctx.idempotency_key."
+        )
+        return problems
+
+    task, before = await prepare()
+    result = await session(task, Fault.TIMEOUT_AFTER).call(name, arguments)
+    if result.status is Status.UNKNOWN:
+        problems.append("Lost reply: check_status gave no answer. It may have raised an error.")
+    elif not result.ok:
+        problems.append(
+            "Lost reply: check_status did not find a change that was made, so a retry could make "
+            "it again."
+        )
+
+    task, before = await prepare()
+    current = session(task, Fault.TIMEOUT_BEFORE)
+    result = await current.call(name, arguments)
+    if result.status is Status.UNKNOWN:
+        problems.append("Lost request: check_status gave no answer. It may have raised an error.")
+    elif result.ok:
+        problems.append(
+            "Lost request: check_status reported a change that was not made. Look it up by "
+            "ctx.idempotency_key, not by the arguments."
+        )
+    else:
+        result = await current.call(name, arguments)
+        if not result.ok or await amount() - before != 1:
+            problems.append(f"Lost request: the retry did not work ({result.code or 'no change'}).")
+    return problems
 
 
 @dataclass(frozen=True)

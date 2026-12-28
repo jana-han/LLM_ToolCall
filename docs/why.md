@@ -32,6 +32,8 @@ What the demo does and does not show:
 - That compares defaults, not what the frameworks can do. Both can pause a tool for approval, and
   LangGraph can save its progress. Neither makes a refund with a lost reply safe to repeat: that needs
   an idempotency key and a check, from you or from this library.
+- [`live_test.py`](../examples/live_test.py) runs the job with a real model of your choice. A careful
+  model may ignore the email, but the lost reply and the crash do not depend on the model.
 - The plain loop is a simple one. You can add these protections by hand; the library is them already
   written and tested.
 - A second delivery is recognised because it has the same `task_id` and the same arguments. If a

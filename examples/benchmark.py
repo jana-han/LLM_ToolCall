@@ -125,9 +125,9 @@ async def governed(agent: RunAgent) -> Shop:
             gateway = build_gateway(shop, store, audit)
             session = gateway.session(USER, AGENT, task_id="job-1")
             await agent(session.functions())
-            # Stands in for your approval screen. This manager knows the customer is c-7.
+            # Stands in for your approval screen. This manager approves £20 on A-100 only.
             for request in await gateway.pending_approvals("acme"):
-                approve = request.tool == "refund_order"
+                approve = (request.tool, dict(request.arguments)) == PLAN[2]
                 await (gateway.approve if approve else gateway.reject)(request.id, MANAGER)
                 await session.resume(request.id)
             store.close()

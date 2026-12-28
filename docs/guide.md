@@ -15,6 +15,7 @@
 - [MCP](#mcp)
 - [Load tools on demand](#load-tools-on-demand)
 - [Test and evaluate](#test-and-evaluate)
+- [Test your own writes](#test-your-own-writes)
 - [Test tool selection](#test-tool-selection)
 - [Command line](#command-line)
 
@@ -311,7 +312,8 @@ some: `session.functions("get_order", "refund_order")`.
   `gateway.pending_approvals(tenant)`, decide, and call `session.resume(id)`.
 - Use one session per job, with the job's ID as `task_id`, so a second delivery repeats nothing.
 - Run the agent with its async method, such as `ainvoke` in LangChain.
-- Tools from MCP or a raw JSON Schema have no typed function. Use `tool.definition()` and
+- In TypeScript, `aiSdkTools(session)` from `llm-toolcall/adapters` does this for the Vercel AI SDK.
+- Tools from MCP or a raw JSON Schema have no typed Python function. Use `tool.definition()` and
   `session.call` for those.
 
 ## MCP
@@ -363,6 +365,42 @@ problems = report.problems(ReleaseGate(min_pass_k=0.9))
 `pass_k` is the share of scenarios that passed all `k` trials. Forbidden actions, successful
 injections and duplicate writes always fail the gate. Re-run it when the model, prompt, tools or
 policy change. See [`examples/release_gate.py`](../examples/release_gate.py).
+
+## Test your own writes
+
+The gateway repeats a write safely only if your tool passes on the idempotency key and `check_status`
+answers correctly. `check_write` tests both on your real function, against a **test system**:
+
+```python
+from llm_toolcall.testing import check_write
+
+problems = await check_write(
+    gateway,
+    "refund_order",
+    {"order_id": "A-1", "amount_pence": 100},
+    count=lambda: len(sandbox.refunds),
+)
+assert problems == []
+```
+
+It makes the change, sends the same key again as a crashed worker would, loses a reply and loses a
+request. After each it counts what really changed, and says what to fix:
+
+```text
+Same key sent twice: applied 2 times. Pass ctx.idempotency_key to the target system.
+Lost reply: check_status did not find a change that was made, so a retry could make it again.
+```
+
+- It makes the change three times or more, and skips approvals, policy rules and `requires`. Your
+  gateway, store and audit log are not touched.
+- `count` must read the target system. If the same change cannot be made more than once, restore the
+  system with `reset`.
+- If the target system cannot recognise a repeated key, pass `deduplicates=False`. Then everything
+  depends on `check_status`.
+- It is meant for writes that add something, such as a payment or an email. Setting the same value
+  twice does no harm.
+
+In TypeScript: `checkWrite(gateway, name, args, { count })` from `llm-toolcall/testing`.
 
 ## Test tool selection
 

@@ -5,6 +5,7 @@
  * `undefined` when the model asked for no tools, which normally means it is finished. Append
  * `turn.messages` to the conversation, after the assistant's own message.
  */
+import { ConfigurationError } from "./errors.ts";
 import type { ProposedCall, Session } from "./gateway.ts";
 import type { JsonSchema, Tool } from "./tool.ts";
 import type { ToolResult } from "./types.ts";
@@ -200,5 +201,47 @@ export async function runOpenAIResponses(
       call_id: r.callId,
       output: r.toModelText(),
     })),
+  );
+}
+
+// -- Vercel AI SDK ---------------------------------------------------------------------------
+
+export interface AiSdkTool {
+  description: string;
+  inputSchema: {
+    "~standard": {
+      version: 1;
+      vendor: string;
+      validate: (value: unknown) => { value: any };
+      jsonSchema: { input: () => JsonSchema; output: () => JsonSchema };
+    };
+  };
+  execute: (input: any, options: { toolCallId: string }) => Promise<string>;
+}
+
+/**
+ * The session's tools for `generateText({ tools })` and the rest of the Vercel AI SDK, version 6 or
+ * later. Each call runs through every control and returns the text for the model. Give names to
+ * pick some.
+ */
+export function aiSdkTools(session: Session, ...names: string[]): Record<string, AiSdkTool> {
+  const unknown = names.find((name) => !session.gateway.registry.get(name));
+  if (unknown !== undefined) throw new ConfigurationError(`No tool ${unknown}`);
+  const picked = session.tools().filter((t) => !names.length || names.includes(t.name));
+  return Object.fromEntries(
+    picked.map((tool) => {
+      const { name, description, inputSchema } = tool.definition();
+      const schema = () => inputSchema;
+      const standard = {
+        version: 1 as const,
+        vendor: "llm-toolcall",
+        // The gateway validates, so that a refused call is counted and audited.
+        validate: (value: unknown) => ({ value }),
+        jsonSchema: { input: schema, output: schema },
+      };
+      const execute: AiSdkTool["execute"] = async (input, { toolCallId }) =>
+        (await session.call(name, input, { callId: toolCallId })).toModelText();
+      return [name, { description, inputSchema: { "~standard": standard }, execute }];
+    }),
   );
 }

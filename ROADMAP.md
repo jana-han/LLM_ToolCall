@@ -6,11 +6,10 @@ use case. Real use decides what moves up.
 
 ## Now: make it easy to adopt
 
-- **TypeScript drop-in** for the Vercel AI SDK, as `session.functions()` is for Python frameworks.
 - **Approval notifications.** A hook that runs when a call starts waiting, so your code can post to
   Slack, send an email or call a webhook. Today you have to poll `pending_approvals`.
-- **Live-model results.** Run the tool selection test and the refund demo against real models, often
-  enough to publish pass^k. So far they have only run against scripted ones.
+- **Live-model results.** Run [`live_test.py`](examples/live_test.py) and the tool selection test
+  against real models, and publish the results. So far they have only run against scripted ones.
 - **The refund demo in TypeScript.**
 
 ## Next: easier to run in production

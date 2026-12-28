@@ -1,5 +1,12 @@
 # Changelog
 
+## Not released yet
+
+- `check_write` / `checkWrite` tests that a write of yours survives a lost request, a lost reply and a
+  crash, and says what to fix.
+- TypeScript: `aiSdkTools(session)` gives your tools to the Vercel AI SDK, version 6 or later.
+- New example: the refund job with a real model, alone and through the gateway.
+
 ## Python 0.3.0 and TypeScript 0.2.0
 
 - **Security fix.** `resume` could run a reversible write that nobody had approved, or that a person had
