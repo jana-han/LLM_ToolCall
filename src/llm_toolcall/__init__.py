@@ -18,7 +18,7 @@ from .store import Approval, SqliteStore, Store
 from .tool import Applied, NotApplied, RateLimit, Requires, Sensitive, SpendLimit, Tool
 from .types import Agent, Principal, RiskTier, Status, Token, ToolContext, ToolResult
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "Action",
