@@ -1,7 +1,7 @@
 # Releasing
 
-Releases are published by [`release.yml`](../.github/workflows/release.yml) when you push a tag. It
-uses trusted publishing, so there is no token to store or leak.
+Releases are published by [`release.yml`](../.github/workflows/release.yml) when you run it by hand
+or push a tag. It uses trusted publishing, so there is no token to store or leak.
 
 ## Once: PyPI
 
@@ -39,12 +39,17 @@ approve it on the package's page. It can take some minutes to become public.
 1. Change the version: `__version__` in `src/llm_toolcall/__init__.py`, or `npm version --no-git-tag-version`
    in `typescript`. The two versions are independent.
 2. Update the changelog and merge to `main`.
-3. Tag that commit. The tag must match the version, or the release stops.
+3. On GitHub, open Actions → [Release](https://github.com/jana-han/LLM_ToolCall/actions/workflows/release.yml),
+   choose **Run workflow**, keep the branch `main`, and pick the package. It tests, builds and publishes
+   the version on `main`, then creates the tag and the GitHub release.
+
+Pushing a tag to that commit does the same, except for the GitHub release. The tag must match the
+version, or the release stops:
 
 ```bash
 git tag python-v0.2.1
 git push origin python-v0.2.1
 ```
 
-Use `typescript-v0.1.1` for npm. A published version can never be replaced, only followed by a new
+For npm the tag is `typescript-v0.1.1`. A published version can never be replaced, only followed by a new
 one.

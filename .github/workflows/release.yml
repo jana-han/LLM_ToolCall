@@ -1,17 +1,32 @@
-# Tag python-v1.2.3 to publish to PyPI, or typescript-v1.2.3 to publish to npm.
+# Publishes to PyPI or npm. Either choose "Run workflow" on main, or push a tag: python-v1.2.3 or
+# typescript-v1.2.3. A manual run also creates the tag and the GitHub release.
 # Both use trusted publishing, so no token is stored. Set-up: docs/releasing.md
 name: Release
 on:
   push:
     tags: ["python-v*", "typescript-v*"]
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package to publish, in the version that is on main
+        type: choice
+        options: [python, typescript]
+        required: true
+
+concurrency:
+  group: release-${{ inputs.package || github.ref_name }}
 
 permissions:
   contents: read
 
 jobs:
   python-build:
-    if: startsWith(github.ref_name, 'python-v')
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref_name, 'python-v')) ||
+      (inputs.package == 'python' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -20,8 +35,11 @@ jobs:
         with:
           enable-cache: false
       - run: uv sync --locked --all-extras
+      - id: version
+        run: echo "version=$(uv run --no-sync python -c 'import llm_toolcall as m; print(m.__version__)')" >> "$GITHUB_OUTPUT"
       - name: Check that the tag matches the version
-        run: test "$GITHUB_REF_NAME" = "python-v$(uv run --no-sync python -c 'import llm_toolcall as m; print(m.__version__)')"
+        if: github.event_name == 'push'
+        run: test "$GITHUB_REF_NAME" = "python-v${{ steps.version.outputs.version }}"
       - run: uv run --no-sync pytest
       - run: uv build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -44,8 +62,12 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   typescript-build:
-    if: startsWith(github.ref_name, 'typescript-v')
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref_name, 'typescript-v')) ||
+      (inputs.package == 'typescript' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     defaults:
       run:
         working-directory: typescript
@@ -58,8 +80,11 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - run: npm ci
+      - id: version
+        run: echo "version=$(npm pkg get version | tr -d '"')" >> "$GITHUB_OUTPUT"
       - name: Check that the tag matches the version
-        run: test "$GITHUB_REF_NAME" = "typescript-v$(npm pkg get version | tr -d '"')"
+        if: github.event_name == 'push'
+        run: test "$GITHUB_REF_NAME" = "typescript-v${{ steps.version.outputs.version }}"
       - run: npm run check
       - run: npm test
       - run: npm pack
@@ -85,3 +110,21 @@ jobs:
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
       - run: npm publish ./*.tgz --access public
+
+  github-release:
+    # After a manual run, record which commit was published.
+    needs: [python-build, python-publish, typescript-build, typescript-publish]
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' &&
+      (needs.python-publish.result == 'success' || needs.typescript-publish.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.package }}-v${{ needs.python-build.outputs.version || needs.typescript-build.outputs.version }}
+        run: >-
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG"
+          --notes "See the [changelog](https://github.com/$GH_REPO/blob/$TAG/CHANGELOG.md)."
