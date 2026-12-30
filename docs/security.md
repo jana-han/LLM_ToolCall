@@ -49,3 +49,6 @@ can do.
   tables to the gateway's role alone: whoever can write to them can approve calls.
 - **Audit completeness.** Removing the newest lines of a file cannot be detected. Ship events
   elsewhere as well.
+
+Why each control works the way it does, and what it costs, is in the
+[architecture decisions](adr/README.md).
