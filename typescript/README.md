@@ -106,6 +106,7 @@ missing, so a test can check that it is empty:
 - `digestKey`, a stable secret shared by every host.
 - `checkStatus` on every write, and `approverScopes` on irreversible tools. Without them, anyone in
   the tenant can approve.
+- `onApproval`, called once for each new request, to tell a person that a call is waiting.
 - `checkWrite` from `llm-toolcall/testing` in your tests, to see that `checkStatus` works.
 - `pins`: commit the output of `gateway.registry.lock()` and pass it back.
 - Network egress limits outside the process.

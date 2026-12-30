@@ -1,5 +1,10 @@
 # Changelog
 
+## Not released yet
+
+- `on_approval` / `onApproval` runs once when a call starts waiting for approval, so that your code can
+  tell a person.
+
 ## Python 0.4.0 and TypeScript 0.3.0
 
 - `check_write` / `checkWrite` tests that a write of yours survives a lost request, a lost reply and a

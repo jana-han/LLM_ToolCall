@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import difflib
 import inspect
 import json
@@ -118,6 +119,8 @@ class Gateway:
         digest_key: Secret that keys idempotency digests, so that logged keys do not let anyone
             test guesses about arguments. Keep it stable across processes sharing a store.
         middleware: Wraps each tool invocation. Used for fault injection.
+        on_approval: Called once with each new :class:`Approval` request, so that you can tell a
+            person. If it fails or takes over 10 seconds, that is logged and the call still waits.
     """
 
     def __init__(
@@ -131,6 +134,7 @@ class Gateway:
         pins: Mapping[str, str] | None = None,
         digest_key: bytes | None = None,
         middleware: Middleware | None = None,
+        on_approval: Callable[[Approval], Any] | None = None,
         clock: Clock = default_clock,
     ) -> None:
         self.policy = policy or Policy()
@@ -141,6 +145,7 @@ class Gateway:
         self.token_provider = token_provider
         self.digest_key = digest_key
         self.middleware = middleware
+        self.on_approval = on_approval
         self.clock = clock
 
     # -- tools -----------------------------------------------------------------------------
@@ -894,9 +899,10 @@ class Session:
         approval = await store.find_approval(binding)
         if approval is None:
             assert trail.decision is not None
+            request_id = new_id("apr")
             approval = await store.request_approval(
                 Approval(
-                    id=new_id("apr"),
+                    id=request_id,
                     binding=binding,
                     tool=tool.name,
                     arguments=args.canonical,
@@ -911,6 +917,8 @@ class Session:
                     expires_at=now + self.gateway.policy.approval_ttl_s,
                 )
             )
+            if approval.id == request_id:  # or another process asked first
+                await self._notify(approval)
         trail.approval_id = approval.id
         trail.approver = approval.approver or None
         if approval.status == "denied":
@@ -931,6 +939,15 @@ class Session:
                 approval_id=approval.id,
             )
         return approval
+
+    async def _notify(self, approval: Approval) -> None:
+        if (notify := self.gateway.on_approval) is None:
+            return
+        try:
+            await _hook(notify, copy.deepcopy(approval))
+        except Exception as exc:
+            log.error("on_approval failed for %s: %s", approval.id, type(exc).__name__)
+            log.debug("on_approval failure detail", exc_info=True)
 
     async def _preview(self, tool: Tool, args: Validated, ctx: ToolContext) -> Any:
         if tool.preview is None:
@@ -1068,8 +1085,8 @@ async def _invoke(tool: Tool, values: Args, ctx: ToolContext) -> Any:
     return await _maybe_thread(tool.invoke, tool.is_async, values, ctx)
 
 
-async def _hook(fn: Callable[..., Any], values: Args, ctx: ToolContext) -> Any:
-    run = _maybe_thread(fn, inspect.iscoroutinefunction(fn), values, ctx)
+async def _hook(fn: Callable[..., Any], *args: Any) -> Any:
+    run = _maybe_thread(fn, inspect.iscoroutinefunction(fn), *args)
     return await asyncio.wait_for(run, _HOOK_TIMEOUT_S)
 
 

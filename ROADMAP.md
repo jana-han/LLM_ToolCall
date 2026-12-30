@@ -6,8 +6,6 @@ use case. Real use decides what moves up.
 
 ## Now: make it easy to adopt
 
-- **Approval notifications.** A hook that runs when a call starts waiting, so your code can post to
-  Slack, send an email or call a webhook. Today you have to poll `pending_approvals`.
 - **Live-model results.** Run [`live_test.py`](examples/live_test.py) and the tool selection test
   against real models, and publish the results. So far they have only run against scripted ones.
 - **The refund demo in TypeScript.**

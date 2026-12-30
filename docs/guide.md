@@ -129,6 +129,31 @@ connect your own login. Every value on an approval page may come from the model,
 An approval is used up when execution starts. If the tool then fails, the next attempt needs a new
 one.
 
+### Tell a person
+
+`on_approval` runs once when a call starts waiting, so nobody has to poll. Post to Slack, send an email
+or call a webhook:
+
+```python
+async def tell_support(request):  # an Approval
+    text = f"{request.tool} is waiting for you: https://admin.example.com/approvals/{request.id}"
+    async with httpx.AsyncClient(timeout=5) as client:
+        (await client.post(SLACK_WEBHOOK_URL, json={"text": text})).raise_for_status()
+
+
+gateway = Gateway(..., on_approval=tell_support)
+```
+
+- Send a link, not the details. `request.arguments` holds the real values, personal data included, and
+  the model chose them.
+- The link should open a page where the person logs in and then decides. Opening it must not approve
+  anything, because chat apps and mail scanners open links by themselves.
+- A message can get lost. If the hook fails or takes over 10 seconds, that is logged, the call still
+  waits, and the hook is not run again for it. Keep a page that lists `pending_approvals`.
+- The agent waits for the hook, so keep it quick.
+
+In TypeScript it is `onApproval`, and failures go to `onError`.
+
 ## Failures and retries
 
 What your function raises tells the gateway what happened:
