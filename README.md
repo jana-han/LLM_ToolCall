@@ -199,6 +199,8 @@ any of the first six below is missing, so you can use it in CI:
       tests that both work.
 - [ ] `approver_scopes` on irreversible tools. Without them, anyone in the tenant can approve.
 - [ ] `llm-toolcall lock app:gateway` committed, passed as `pins`, and `check` run in CI.
+- [ ] [`on_approval=...`](https://github.com/jana-han/LLM_ToolCall/blob/main/docs/guide.md#tell-a-person),
+      so that a person hears when a call is waiting.
 - [ ] Network egress limits outside the process.
 
 ## What it does not do

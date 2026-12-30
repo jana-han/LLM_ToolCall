@@ -101,6 +101,11 @@ export interface GatewayOptions {
    */
   digestKey?: string | Uint8Array;
   middleware?: Middleware;
+  /**
+   * Called once with each new approval request, so that you can tell a person. If it fails or takes
+   * over 10 seconds, `onError` hears of it and the call still waits.
+   */
+  onApproval?: (approval: Approval) => unknown;
   /** For example `trace.getTracer("my-app")` from `@opentelemetry/api`. */
   tracer?: TracerLike;
   /** Receives internal failures. Error text can hold arguments, so treat it as sensitive. */
@@ -166,6 +171,7 @@ export class Gateway {
   readonly tokenProvider: TokenProvider | undefined;
   readonly digestKey: string | Uint8Array | undefined;
   readonly tracer: TracerLike | undefined;
+  readonly onApproval: GatewayOptions["onApproval"];
   readonly onError: (message: string, error: unknown) => void;
   readonly clock: () => number;
   readonly backoffMs: number;
@@ -183,6 +189,7 @@ export class Gateway {
     this.digestKey = options.digestKey;
     this.middleware = options.middleware;
     this.tracer = options.tracer;
+    this.onApproval = options.onApproval;
     this.onError =
       options.onError ??
       ((message, error) =>
@@ -993,10 +1000,11 @@ export class Session {
   ): Promise<Approval> {
     const { store, policy } = this.gateway;
     const now = this.gateway.clock();
-    const approval =
-      (await store.findApproval(binding)) ??
-      (await store.requestApproval({
-        id: newId("apr"),
+    let approval = await store.findApproval(binding);
+    if (!approval) {
+      const id = newId("apr");
+      approval = await store.requestApproval({
+        id,
         binding,
         tool: tool.name,
         arguments: args.canonical,
@@ -1012,7 +1020,9 @@ export class Session {
         status: "pending",
         approver: "",
         note: "",
-      }));
+      });
+      if (approval.id === id) await this.#notify(approval); // or another process asked first
+    }
     trail.approval = approval;
     const approvalId = approval.id;
     if (approval.status === "denied") {
@@ -1031,6 +1041,16 @@ export class Session {
       );
     }
     return approval;
+  }
+
+  async #notify(approval: Approval): Promise<void> {
+    const { onApproval, onError } = this.gateway;
+    if (!onApproval) return;
+    try {
+      await withTimeout(HOOK_TIMEOUT_MS, async () => onApproval(structuredClone(approval)));
+    } catch (error) {
+      onError(`onApproval failed for ${approval.id}`, error);
+    }
   }
 
   async #preview(tool: Tool, args: Validated, ctx: ToolContext): Promise<Json> {
