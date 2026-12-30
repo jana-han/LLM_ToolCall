@@ -1,6 +1,6 @@
 # Changelog
 
-## Not released yet
+## Python 0.5.0 and TypeScript 0.4.0
 
 - `on_approval` / `onApproval` runs once when a call starts waiting for approval, so that your code can
   tell a person.
