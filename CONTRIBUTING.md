@@ -21,6 +21,9 @@ npm test
 Set `TEST_POSTGRES_URL` to an empty test database to include the PostgreSQL tests in both.
 
 - Make a change to a control in both languages, or say in the pull request why it applies to one.
+- Add a case for it to [`conformance/cases.json`](conformance/cases.json). Both test suites run that
+  file, so the languages cannot drift apart on it. A case lists the tools, the steps with the exact
+  outcome of each, and how often each tool really ran.
 - The two `SCHEMA` definitions must stay the same. `tests/test_interop.py` checks that they work
   together.
 - Controls must fail closed. Add a test that shows the call did **not** run.
