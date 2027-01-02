@@ -23,7 +23,8 @@ process or a WebAssembly core, but both bring back the deployment and the proces
 
 - Users in either language get a native API and native errors.
 - Every behaviour has to be built and tested twice, and the two can drift. Each language has its own test
-  suite covering the same controls.
+  suite, and both run the same [list of cases](../../conformance/cases.json) for the decisions that
+  must match. What is not in that list can still drift.
 - Some tools exist only in Python for now: the command line and the tool linter.
 - Idempotency keys for the same call differ between the languages, so a task must run from start to
   finish in one of them.

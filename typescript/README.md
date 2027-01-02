@@ -117,6 +117,8 @@ missing, so a test can check that it is empty:
   `trace.getTracer("my-app")`.
 - There is no command line or tool linter. For agent frameworks there is `aiSdkTools`, and
   Python has `session.functions()`.
+- JavaScript numbers decide two edge cases: an integer above 2^53 is refused, and `1.0` counts as `1`.
+  Python accepts the first and refuses the second.
 - Both can share one PostgreSQL database, with one approval screen for both. Run each task from start
   to finish in one language, because the keys of the same call differ.
 
